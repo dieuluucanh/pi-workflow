@@ -10,6 +10,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { listNodes } from "./worktree-store.ts";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -58,6 +59,7 @@ async function boot() {
     made,
     ctx: made.ctx,
     fake,
+    agentDir,
     async cleanup() {
       try {
         await pi.emit("session_shutdown", { reason: "quit" }, made.ctx);
@@ -166,6 +168,19 @@ test("a policy-undone row does not block the next plain-string row, and the run 
     });
     assert.match(skipped.text, /policy_undone/);
     assert.match(skipped.text, /NOT accepted/);
+    // The committed disposition projects onto the reported Builder node.
+    const builderNodes: any[] = [];
+    const roots = fs.existsSync(path.join(b.agentDir, "worktrees"))
+      ? fs.readdirSync(path.join(b.agentDir, "worktrees"))
+      : [];
+    for (const root of roots) {
+      for (const node of listNodes(b.agentDir, root)) {
+        if (node.role === "builder" && node.refs?.rowRef === "2") builderNodes.push(node);
+      }
+    }
+    assert.equal(builderNodes.length, 1, "row 2 has one Builder node");
+    assert.equal(builderNodes[0]?.status, "cancelled", "UNDONE projects cancelled, never reported/accepted");
+    assert.equal(builderNodes[0]?.refs?.attemptId, row2.attempts[0].attemptId);
 
     // Row 3 has no declared dependency: it still runs.
     const dispatched = await callTool(b, "orchestrator_dispatch", {

@@ -40,6 +40,7 @@ import {
   type AcceptanceEvaluation,
 } from "./orchestrator-accept.ts";
 import {
+  classifyOrchestratorRun,
   isTerminalRunPhase,
   latestAttempt,
   runRow,
@@ -55,6 +56,10 @@ import { MAX_KICKOFF_CHARS } from "./orchestrator-child-contract.ts";
 import { childContractKey } from "./orchestrator-child-contract.ts";
 import type { OrchestratorAttemptEvidence } from "./orchestrator-evidence.ts";
 import { summarizeChildTodos } from "./orchestrator-report.ts";
+import {
+  rowHasCurrentReport,
+  selectOrchestratorRecovery,
+} from "./orchestrator-recovery.ts";
 
 /** The default status stays readable; every line below is additionally bounded. */
 export const STATUS_MAX_CHARS = 12_000;
@@ -185,7 +190,27 @@ function describeEvaluationRemaining(
 }
 
 function reportUnreviewed(row: OrchestratorRunRow): boolean {
-  return row.lastReport !== undefined && row.acceptance.status !== ACCEPTED;
+  return (
+    row.acceptance.status !== ACCEPTED &&
+    (rowHasCurrentReport(row) ||
+      (row.attemptsUnknown === true &&
+        row.attempts.length === 0 &&
+        row.lastReport !== undefined))
+  );
+}
+
+function currentOwnerLabel(
+  run: OrchestratorRun,
+  child: OrchestratorChildState | undefined,
+): string {
+  if (
+    child &&
+    child.phase !== "idle" &&
+    child.phase !== "disposed"
+  ) {
+    return `Builder ${child.phase} row ${child.ref ?? "?"}`;
+  }
+  return run.currentRef ? `parent (row ${run.currentRef})` : "parent";
 }
 
 /** The one-line classification of the latest retained report. */
@@ -360,6 +385,7 @@ export function selectNextAction(
     };
   }
   const current = run.currentRef ? runRow(run, run.currentRef) : undefined;
+  const recovery = selectOrchestratorRecovery(input);
   if (
     run.phase === "stopping" ||
     run.phaseUnsupported !== undefined ||
@@ -373,6 +399,23 @@ export function selectNextAction(
     return {
       kind: "wait",
       text: `Run ${run.runId} is stopping — reconciliation required (${reason}). Do not accept, retry, resume or start work. Recheck the SAME intent with orchestrator_abort {recheck:true, intentId} or /orchestrator stop; only proved evidence may seal it cancelled.`,
+    };
+  }
+  if (run.userPause) {
+    const currentRow = run.currentRef ? runRow(run, run.currentRef) : undefined;
+    const boundary =
+      currentRow &&
+      currentRow.hold === undefined &&
+      recovery.reportMatches &&
+      reportUnreviewed(currentRow)
+        ? ` A matching report is recorded on row ${currentRow.ref} (attempt ${latestAttempt(currentRow)?.attemptId ?? "none"}); resume reconciles and delivers its decision to the parent for review before any new round.`
+        : recovery.kind === "released_abort"
+          ? ` The released abort has no warm route; an explicit continuation may reconcile evidence and perform one capped fresh retry when authorized.`
+          : "";
+    return {
+      kind: "operator_resume",
+      ...(run.currentRef ? { rowRef: run.currentRef } : {}),
+      text: `Run ${run.runId} is paused by the user (${run.userPause.state}, ${run.userPause.pauseId}). Release only on an explicit current user request via orchestrator_resume or /orchestrator resume; the shared operation resumes the exact suspended warm Builder in place with no new round, reconciles a boundary report first, never clears an unrelated row hold and keeps the pause on any refusal.${boundary}`,
     };
   }
   const isSettled = (row: OrchestratorRunRow): boolean => {
@@ -515,7 +558,68 @@ export function selectNextAction(
     };
   }
 
-  // No owned child from here on.
+  // No owned child from here on. Exact identity decides which attempt owns
+  // the displayed report before any accept/continue/retry hint is produced.
+  if (recovery.kind === "identity_mismatch") {
+    const row = recovery.rowRef ? runRow(run, recovery.rowRef) : undefined;
+    const identityBits = [
+      recovery.reportAttemptId
+        ? `report attempt ${recovery.reportAttemptId}`
+        : "no matching report attempt",
+      recovery.attemptId
+        ? `latest attempt ${recovery.attemptId}`
+        : "no latest attempt",
+    ].join(", ");
+    return {
+      kind: "escalate",
+      ...(row ? { rowRef: row.ref } : {}),
+      text: `Row ${recovery.rowRef ?? "?"} has a displayed report that does not match the current attempt identity (${identityBits}). ${recovery.reason ? `Reason: ${oneLine(recovery.reason, 180)}. ` : ""}Do not accept or continue the old text as the latest attempt's report. Inspect orchestrator_status with the exact row/attempt ids, then reconcile or use a permitted fresh retry.`,
+    };
+  }
+  if (recovery.kind === "lost_owner") {
+    const row = recovery.rowRef ? runRow(run, recovery.rowRef) : undefined;
+    const budget = row ? budgetOf(row, input.maxAttemptsPerRow) : undefined;
+    if (row && budget?.state !== "ok") {
+      return {
+        kind: "escalate",
+        rowRef: row.ref,
+        text: `Row ${row.ref}'s latest attempt is recorded as running but no child owns the session (reload/interruption), and no further round can start (${budget?.unknown ? "UNKNOWN work-round history" : "work-round cap reached"}). Inspect the retained evidence and reconcile before acting; do not dispatch blindly.`,
+      };
+    }
+    return {
+      kind: "escalate",
+      ...(recovery.rowRef ? { rowRef: recovery.rowRef } : {}),
+      text: `Row ${recovery.rowRef ?? "?"}'s latest attempt is recorded as running but no child owns the session (reload/interruption). Reconcile the run record (orchestrator_status with rowRef ${recovery.rowRef ?? "?"}${recovery.attemptId ? ` and attemptId ${recovery.attemptId}` : ""}) or retry fresh if its budget allows; do not dispatch another row blindly.`,
+    };
+  }
+  if (recovery.kind === "released_abort" || recovery.kind === "released_failure") {
+    const row = recovery.rowRef ? runRow(run, recovery.rowRef) : current;
+    if (row) {
+      const latest = latestAttempt(row);
+      const budget = budgetOf(row, input.maxAttemptsPerRow);
+      if (budget.state !== "ok") {
+        return {
+          kind: "escalate",
+          rowRef: row.ref,
+          text: `Row ${row.ref}'s last round ${latest?.outcome ?? recovery.kind} and ${
+            budget.unknown
+              ? "its work-round history is UNKNOWN"
+              : `it is at its ${budget.max}-round cap (${describeRoundHistory(budget)})`
+          }. Inspect the failure/evidence (orchestrator_status with rowRef ${row.ref}${latest ? ` and attemptId ${latest.attemptId}` : ""}), then decide with the user instead of silently starting another round. ${ATTEMPT_CAP_AUDIT_HINT}`,
+        };
+      }
+      return {
+        kind: "retry",
+        rowRef: row.ref,
+        text: `Row ${row.ref}'s latest round ${latest?.outcome ?? recovery.kind}${
+          latest?.reason ? ` (${oneLine(latest.reason, 180)})` : ""
+        }. A failed/aborted round has no warm completion report to accept or continue; separate any older row report from this attempt, then ${retryText(
+          row,
+          budget,
+        )} with an amended instruction when the remaining work is in scope.`,
+      };
+    }
+  }
   const reportRow = pickReportRow();
   if (reportRow) {
     const heldReport = heldAction(reportRow);
@@ -595,9 +699,13 @@ export function selectNextAction(
     };
   }
 
-  const firstHeld = run.rows.find((row) => row.hold);
-  const heldNow = heldAction(firstHeld);
-  if (heldNow) return heldNow;
+  // A hold belongs to its row: never let it preempt another eligible row or a
+  // current pending decision. Held rows are filtered from implicit work via
+  // isSettled; they are reported only when nothing else is eligible.
+  if (current?.hold) {
+    const heldCurrent = heldAction(current);
+    if (heldCurrent) return heldCurrent;
+  }
 
   if (run.phase === "paused" || run.phase === "interrupted") {
     const row = current ?? run.rows.find((candidate) => !isSettled(candidate));
@@ -665,16 +773,29 @@ export function selectNextAction(
     }
     if (isSettled(current)) {
       const pending = run.rows.find((row) => !isSettled(row));
-      return pending
-        ? {
-            kind: "dispatch",
-            rowRef: pending.ref,
-            text: `Dispatch row ${pending.ref} with orchestrator_dispatch.`,
-          }
-        : {
-            kind: "finished",
-            text: "Every row is done; run the plan's final verification if it has one.",
-          };
+      if (pending) {
+        return {
+          kind: "dispatch",
+          rowRef: pending.ref,
+          text: `Dispatch row ${pending.ref} with orchestrator_dispatch.`,
+        };
+      }
+      const heldAfter = run.rows.filter((row) => row.hold);
+      if (heldAfter.length > 0) {
+        return {
+          kind: "wait",
+          text: `Outstanding waits remain (${heldAfter
+            .map(
+              (row) =>
+                `row ${row.ref} ${row.hold!.cause}: ${row.hold!.outstanding.join(", ") || "waiting"}`,
+            )
+            .join("; ")}). This is NOT completion: no eligible row remains and no hold was cleared. Recheck one specific held row with orchestrator_resume_row only when its blocker is verified and evidenced.`,
+        };
+      }
+      return {
+        kind: "finished",
+        text: "Every row is done; run the plan's final verification if it has one.",
+      };
     }
     if (current.acceptance.status === ACCEPTED) {
       return {
@@ -713,16 +834,26 @@ export function selectNextAction(
   }
 
   const pending = run.rows.find((row) => !isSettled(row));
-  return pending
-    ? {
-        kind: "dispatch",
-        rowRef: pending.ref,
-        text: `Dispatch row ${pending.ref} with orchestrator_dispatch.`,
-      }
-    : {
-        kind: "finished",
-        text: "Every row is done; run the plan's final verification if it has one.",
-      };
+  if (pending) {
+    return {
+      kind: "dispatch",
+      rowRef: pending.ref,
+      text: `Dispatch row ${pending.ref} with orchestrator_dispatch.`,
+    };
+  }
+  const heldRows = run.rows.filter((row) => row.hold);
+  if (heldRows.length > 0) {
+    return {
+      kind: "wait",
+      text: `Outstanding waits remain (${heldRows
+        .map((row) => `row ${row.ref} ${row.hold!.cause}: ${row.hold!.outstanding.join(", ") || "waiting"}`)
+        .join("; ")}). This is NOT completion: no eligible row remains and no hold was cleared. Recheck one specific held row with orchestrator_resume_row only when its blocker is verified and evidenced.`,
+    };
+  }
+  return {
+    kind: "finished",
+    text: "Every row is done; run the plan's final verification if it has one.",
+  };
 }
 
 /** Format the bounded default status. Read-only and clock-injected. */
@@ -748,6 +879,36 @@ export function formatOrchestratorStatus(
       `Phase: unrecognized persisted value "${run.phaseUnsupported}" — reconcile this run before starting anything new.`,
     );
   }
+  if (run.userPause) {
+    lines.push(
+      `User pause: ${run.userPause.state} (${run.userPause.pauseId}, requested ${iso(run.userPause.requestedAt)}${run.userPause.settledAt === undefined ? "" : `, settled ${iso(run.userPause.settledAt)}`}) — advancement is fenced; release only via explicit /orchestrator resume or orchestrator_resume.`,
+    );
+  }
+  const classification = classifyOrchestratorRun(run);
+  const heldRefs = run.rows.filter((row) => row.hold).map((row) => row.ref);
+  const openReportRefs = run.rows
+    .filter(
+      (row) =>
+        !row.disposition &&
+        row.acceptance.status !== "accepted" &&
+        row.lastReport !== undefined,
+    )
+    .map((row) => row.ref);
+  const eligibleRef = run.rows.find((row) => {
+    if (
+      row.disposition ||
+      row.acceptance.status === "accepted" ||
+      row.hold ||
+      row.lastReport !== undefined
+    ) {
+      return false;
+    }
+    const state = input.todo?.(row.ref);
+    return state?.completed !== true && state?.cancelled !== true;
+  })?.ref;
+  lines.push(
+    `Summary: accepted ${classification.accepted} · disposed ${classification.disposed} · open ${classification.open} · reported ${classification.reported} · held ${classification.held} · current owner ${currentOwnerLabel(run, child)} · eligible dispatch ${eligibleRef ?? "none"} · open reports ${openReportRefs.length > 0 ? openReportRefs.join(",") : "none"} · outstanding waits ${heldRefs.length > 0 ? heldRefs.join(",") : "none"}`,
+  );
   if (run.recoveredFrom) {
     lines.push(
       `Recovered from ${run.recoveredFrom.runId}/${run.recoveredFrom.ref} (logical ${run.recoveredFrom.logicalId}).`,

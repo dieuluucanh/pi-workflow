@@ -220,10 +220,16 @@ test("inheritance: malformed env is reported and ignored", () => {
   assert.ok(resolved.inheritedError);
 });
 
-test("args: status, limits and reset parse strictly", () => {
+test("args: status, limits, reset and reconcile parse strictly", () => {
   assert.deepEqual(parseShellGuardArgs(""), { action: "status" });
   assert.deepEqual(parseShellGuardArgs("status"), { action: "status" });
   assert.deepEqual(parseShellGuardArgs("reset"), { action: "reset" });
+  assert.deepEqual(parseShellGuardArgs("reconcile r1"), {
+    action: "reconcile",
+    id: "r1",
+  });
+  assert.equal(parseShellGuardArgs("reconcile").action, "error");
+  assert.equal(parseShellGuardArgs("reconcile r1 now").action, "error");
   assert.deepEqual(parseShellGuardArgs("limits 60 300"), {
     action: "limits",
     limits: { defaultTimeoutSeconds: 60, maxTimeoutSeconds: 300 },
@@ -258,7 +264,12 @@ test("args: zero, unlimited, fractions, missing values and extras are refused", 
 test("completions: subcommands and the limits scope position", () => {
   const subs = shellGuardArgumentCompletions("");
   assert.ok(subs);
-  assert.deepEqual(subs?.map((s) => s.label), ["status", "limits", "reset"]);
+  assert.deepEqual(subs?.map((s) => s.label), [
+    "status",
+    "limits",
+    "reset",
+    "reconcile",
+  ]);
 
   assert.ok(shellGuardArgumentCompletions("lim"));
   assert.equal(shellGuardArgumentCompletions("limx"), null);

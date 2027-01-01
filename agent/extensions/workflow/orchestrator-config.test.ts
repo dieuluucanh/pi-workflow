@@ -67,6 +67,7 @@ test("orchestrator limits: defaults mirror the execution constants", () => {
     DEFAULT_MAX_INSTRUCTION_CHARS,
   );
   assert.deepEqual([...ORCHESTRATOR_LIMIT_KEYS], [
+    "stallTimeoutMs",
     "childTimeoutMs",
     "gitTimeoutMs",
     "maxAttemptsPerRow",
@@ -92,6 +93,7 @@ test("orchestrator coerce: valid values are floored, never widened past the cap"
     maxInstructionChars: 6_000,
   });
   assert.deepEqual(coerced, {
+    stallTimeoutMs: 1_200_000,
     childTimeoutMs: 1_234,
     gitTimeoutMs: 5_000,
     maxAttemptsPerRow: 3,
@@ -119,6 +121,7 @@ test("orchestrator coerce: valid values are floored, never widened past the cap"
 
 test("orchestrator coerce: invalid values fall back to the base", () => {
   const base = {
+    stallTimeoutMs: 90_000,
     childTimeoutMs: 10_000,
     gitTimeoutMs: 20_000,
     maxAttemptsPerRow: 4,
@@ -129,6 +132,7 @@ test("orchestrator coerce: invalid values fall back to the base", () => {
     assert.deepEqual(
       coerceOrchestratorLimits(
         {
+          stallTimeoutMs: bad,
           childTimeoutMs: bad,
           gitTimeoutMs: bad,
           maxAttemptsPerRow: bad,
@@ -326,7 +330,7 @@ test("a removed verificationTimeoutSeconds is reported, never applied", () => {
 
 test("describe: one bounded line names every limit", () => {
   const line = describeOrchestratorLimits(DEFAULT_ORCHESTRATOR_LIMITS);
-  assert.match(line, /child \d+s/);
+  assert.match(line, /stall \d+s/);
   assert.doesNotMatch(line, /checks/);
   assert.match(line, /git \d+s/);
   assert.match(line, /attempts 5\/row/);
@@ -336,7 +340,7 @@ test("describe: one bounded line names every limit", () => {
 
 // ── controller wiring ───────────────────────────────────────────────
 
-test("reduced childTimeoutMs reaches the controller port", async () => {
+test("a silent Build child stalls on activity, not a total-turn budget", async () => {
   const child = {
     sessionId: "s",
     modelLabel: "fake/model",
@@ -346,6 +350,23 @@ test("reduced childTimeoutMs reaches the controller port", async () => {
     abort: async () => undefined,
     isStreaming: () => false,
     dispose: () => undefined,
+  };
+  let t = 0;
+  let seq = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  const advance = (ms: number): void => {
+    const target = t + ms;
+    for (let guard = 0; guard < 100; guard += 1) {
+      const due = [...timers.entries()]
+        .filter(([, timer]) => timer.at <= target)
+        .sort((a, b) => a[1].at - b[1].at)[0];
+      if (!due) break;
+      const [id, timer] = due;
+      timers.delete(id);
+      t = timer.at;
+      timer.run();
+    }
+    t = target;
   };
   let settled = 0;
   let failed = "";
@@ -358,7 +379,14 @@ test("reduced childTimeoutMs reaches the controller port", async () => {
     onError: ({ error }) => {
       failed = error;
     },
-    timeoutMs: 20,
+    now: () => t,
+    setTimer: (run, ms) => {
+      const id = ++seq;
+      timers.set(id, { at: t + Math.max(1, ms), run });
+      return { cancel: () => timers.delete(id) };
+    },
+    stallTimeoutMs: 61_000,
+    shellMaxTimeoutSeconds: 1,
   });
   const run = controller.start({
     sessionId: "s",
@@ -367,10 +395,12 @@ test("reduced childTimeoutMs reaches the controller port", async () => {
     ref: "1",
     total: 1,
   });
-  await new Promise((resolve) => setTimeout(resolve, 80));
+  await new Promise((resolve) => setImmediate(resolve));
+  advance(61_000);
+  await new Promise((resolve) => setImmediate(resolve));
   await run;
   assert.equal(settled, 0);
-  assert.match(failed, /did not finish/i);
+  assert.match(failed, /no activity/i);
   assert.equal(controller.state().phase, "disposed");
 });
 
@@ -382,6 +412,7 @@ test("orchestrator keys match the limits interface", () => {
     "gitTimeoutMs",
     "maxAttemptsPerRow",
     "maxInstructionChars",
+    "stallTimeoutMs",
   ]);
 });
 

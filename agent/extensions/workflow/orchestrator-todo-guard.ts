@@ -11,6 +11,7 @@
 
 import { itemStatus, type TodoItem } from "./utils.ts";
 import { latestAttempt, type OrchestratorRunRow } from "./orchestrator-run.ts";
+import type { DirectorMilestone, DirectorRun } from "./director-run.ts";
 
 /**
  * True only when the recorded acceptance covers the row's LATEST attempt and
@@ -125,4 +126,81 @@ export function rowTagCompletionAllowed(
 ): boolean {
   if (beforeStatus === "completed" || afterStatus !== "completed") return true;
   return boundRowMayBeCompleted(row);
+}
+
+// ── Director milestone rows ──────────────────────────────────────────
+
+/** A Director milestone closes only through director_accept/director_skip. */
+export function directorMilestoneMayBeCompleted(
+  milestone: DirectorMilestone,
+): boolean {
+  return milestone.status === "accepted" || milestone.status === "skipped";
+}
+
+export function directorCompletionRefusalText(input: {
+  action: string;
+  runId: string;
+  milestone: DirectorMilestone;
+}): string {
+  return (
+    `Milestone ${input.milestone.ref} belongs to the bound Director run and can only be closed through director_accept (accepted) or director_skip (undone). ` +
+    `workflow_todo ${input.action} cannot complete it; call director_accept or director_skip for run ${input.runId}.`
+  );
+}
+
+/** Refuse removing/renumbering/retexting or prematurely completing a bound row. */
+export function directorUpdateRefusal(input: {
+  runId: string;
+  run: DirectorRun;
+  currentItems: readonly TodoItem[];
+  nextItems: readonly TodoItem[];
+}): string | undefined {
+  for (const milestone of input.run.rows) {
+    const before = input.currentItems.find(
+      (item) => todoRefOf(item) === milestone.ref,
+    );
+    if (!before) continue;
+    const after = input.nextItems.find(
+      (item) => todoRefOf(item) === milestone.ref,
+    );
+    if (!after) {
+      return `Update refused: milestone ${milestone.ref} is bound to Director run ${input.runId} and cannot be removed or renumbered by workflow_todo. Finish or abort the run first.`;
+    }
+    const beforeStatus = itemStatus(before);
+    const afterStatus = itemStatus(after);
+    if (
+      beforeStatus !== "completed" &&
+      afterStatus === "completed" &&
+      !directorMilestoneMayBeCompleted(milestone)
+    ) {
+      return `Update refused: milestone ${milestone.ref} is bound to Director run ${input.runId} and closes only through director_accept/director_skip. A completed status in the update cannot bypass that decision.`;
+    }
+    if (
+      after.text !== before.text ||
+      (before.id !== undefined &&
+        after.id !== undefined &&
+        after.id !== before.id)
+    ) {
+      return `Update refused: milestone ${milestone.ref} is bound to the Director run; changing its text or stable id would replace the binding that acceptance validated. Use director_retry/director_skip or abort the run instead.`;
+    }
+  }
+  return undefined;
+}
+
+export function directorClearRefusal(runId: string): string {
+  return (
+    `Clear refused: Director run ${runId} is bound to this list. ` +
+    "Finish each milestone through director_accept/director_skip, or abort the run, before clearing/replacing the list. " +
+    "Ordinary non-Director TODOs are unaffected."
+  );
+}
+
+/** `[DONE:ref]` prose tags cannot close a bound milestone either. */
+export function directorTagCompletionAllowed(
+  milestone: DirectorMilestone,
+  beforeStatus: string | undefined,
+  afterStatus: string,
+): boolean {
+  if (beforeStatus === "completed" || afterStatus !== "completed") return true;
+  return directorMilestoneMayBeCompleted(milestone);
 }

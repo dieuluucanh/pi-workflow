@@ -806,9 +806,9 @@ test("a completed run releases the prompt in Orchestrator and Plan mode", async 
   );
 });
 
-test("a running child still receives prose as a steer", async () => {
+test("a running child never receives raw user prose; the parent receives it once", async () => {
   // No `holdPrompt`: the fake kickoff resolves, which leaves the controller
-  // phase `running` without settling, exactly the state a steer targets.
+  // phase `running` without settling.
   await withBoot({}, async (b) => {
     await startTwoRows(b);
     await callTool(b, "orchestrator_dispatch", {
@@ -818,18 +818,29 @@ test("a running child still receives prose as a steer", async () => {
     const child = b.fake.created[0];
     assert.ok(child);
     assert.equal(child.promptCalls, 1, "the kickoff was the only prompt");
+    const echoesBefore = b.pi.entries.filter(
+      (entry) =>
+        entry.type === "workflow-orchestrator-child-transcript" ||
+        JSON.stringify(entry.data ?? {}).includes("you → child"),
+    ).length;
 
     const routed = await b.pi.emit(
       "input",
       { text: "Also cover the cancelled row.", source: "interactive" },
       b.ctx,
     );
-    assert.deepEqual(routed, [{ action: "handled" }]);
+    assert.deepEqual(routed, [{ action: "continue" }]);
     assert.equal(
       child.promptCalls,
-      2,
-      "the running child received the prose, not the parent",
+      1,
+      "raw prose is never forwarded to the running child",
     );
+    const echoesAfter = b.pi.entries.filter(
+      (entry) =>
+        entry.type === "workflow-orchestrator-child-transcript" ||
+        JSON.stringify(entry.data ?? {}).includes("you → child"),
+    ).length;
+    assert.equal(echoesAfter, echoesBefore, "no misleading you->child echo");
 
     // A live child owns custody: an authoritative disposition is refused, so
     // "every row settled while the child is live" cannot happen by design.

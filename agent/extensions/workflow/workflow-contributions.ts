@@ -31,6 +31,7 @@ import {
   orchestratorChildReported,
 } from "./orchestrator-child-controller.ts";
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
+import { orchestratorBlockedLabel } from "./orchestrator-activity.ts";
 import {
   COMPOSER_CONTROL_KIND,
   COMPOSER_CONTROL_SLOT,
@@ -123,6 +124,8 @@ export interface WorkflowContributionInput {
     phase: string;
     blockedReason?: string;
     nextTaskId?: string;
+    /** The durable parent-run user pause, when one is held. */
+    userPause?: { pauseId: string; state: "pausing" | "paused" };
     /** The live in-process Build child (no window/tab). */
     child?: {
       ref: string;
@@ -147,6 +150,11 @@ export interface WorkflowContributionInput {
     };
     /** Which TODO panel the pinned widget shows; display-only. */
     view?: "auto" | "parent" | "child";
+    /** Local provider outage facts shared with the composer/footer. */
+    providerOutage?: {
+      line: string;
+      local: string;
+    };
     /**
      * Whether the current child snapshot belongs to the current launch and may
      * own the TODO panel. A live-but-detached child (for example after a
@@ -563,34 +571,6 @@ export function buildWorkflowContributions(
           enabled: true,
         });
       }
-      if (child.phase === "running" || child.phase === "starting") {
-        out.push({
-          id: "orchestrator-pause",
-          kind: "action",
-          slot: "action",
-          label: "Pause child",
-          description: "/orchestrator pause",
-          tone: "warning",
-          order: 44,
-          group: RUN_CONTROLS_GROUP,
-          command: { name: "orchestrator", args: "pause" },
-          enabled: true,
-        });
-      }
-      if (child.phase === "paused") {
-        out.push({
-          id: "orchestrator-resume",
-          kind: "action",
-          slot: "action",
-          label: "Resume child",
-          description: "/orchestrator resume",
-          tone: "info",
-          order: 44,
-          group: RUN_CONTROLS_GROUP,
-          command: { name: "orchestrator", args: "resume" },
-          enabled: true,
-        });
-      }
       out.push({
         id: "orchestrator-abort",
         kind: "action",
@@ -604,29 +584,86 @@ export function buildWorkflowContributions(
         enabled: true,
       });
     }
-    if (run.blockedReason) {
+    // Parent-run controls: available without a live child too (pausing
+    // between rows must never require a Builder).
+    const activeRun = !["completed", "cancelled", "incomplete", "paused", "stopping"].includes(run.phase);
+    if (activeRun && !run.userPause) {
       out.push({
-        id: "orchestrator-blocked",
+        id: "orchestrator-pause",
+        kind: "action",
+        slot: "action",
+        label: "Pause run",
+        description: "Pause the run at the parent (/orchestrator pause)",
+        tone: "warning",
+        order: 44,
+        group: RUN_CONTROLS_GROUP,
+        command: { name: "orchestrator", args: "pause" },
+        enabled: true,
+      });
+    }
+    // Resume is advertised only for a real suspended owner (user pause, a warm
+    // paused child, or a retained report). A released abort has no warm route,
+    // so it must not publish a dead Resume action.
+    if (
+      run.userPause ||
+      child?.phase === "paused" ||
+      orchestratorChildReported(child?.phase)
+    ) {
+      out.push({
+        id: "orchestrator-resume",
+        kind: "action",
+        slot: "action",
+        label: "Resume run",
+        description: "Resume the paused run at the parent (/orchestrator resume)",
+        tone: "info",
+        order: 44,
+        group: RUN_CONTROLS_GROUP,
+        command: { name: "orchestrator", args: "resume" },
+        enabled: true,
+      });
+    }
+    if (run.providerOutage) {
+      out.push({
+        id: "orchestrator-provider",
         kind: "status",
         slot: "status",
-        text: `blocked: ${run.blockedReason.slice(0, 160)}`,
+        text: `${run.providerOutage.line} · ${run.providerOutage.local}`.slice(0, 360),
         tone: "warning",
         order: 46,
       });
     }
-    if (childLive) {
-      // Truthful prompt routing: running prose is forwarded, paused prose is
-      // queued for resume, and a starting/verifying child cannot accept one.
-      const hint =
-        child?.phase === "paused"
-          ? "paused — prompts are queued; /orchestrator resume delivers them"
+    if (run.blockedReason) {
+      const label = orchestratorBlockedLabel(run.blockedReason);
+      out.push({
+        id: "orchestrator-blocked",
+        kind: "status",
+        slot: "status",
+        text: `${label}: ${run.blockedReason.slice(0, 160)}`,
+        tone: "warning",
+        order: 46,
+      });
+    }
+    {
+      // The user talks to ONE root session: every prompt reaches the parent,
+      // including while a released abort is waiting for a fresh request.
+      const label = run.blockedReason
+        ? orchestratorBlockedLabel(run.blockedReason)
+        : undefined;
+      const hint = run.userPause
+        ? `run paused (${run.userPause.state}) — prompts still reach the parent; Resume run (/orchestrator resume) continues the exact suspended work`
+        : child?.phase === "paused"
+          ? "Builder paused — prompts still reach the parent; Resume run (/orchestrator resume) continues the same invocation"
           : orchestratorChildReported(child?.phase)
-            ? "report ready — /orchestrator resume repairs on the warm session; /orchestrator retry starts fresh"
-            : child?.phase === "starting"
-              ? "child is starting — wait for Working before sending a note"
-              : child?.phase === "settling"
-                ? "child is verifying — wait for the next row"
-                : "prompts are forwarded to the Build child";
+            ? "report ready — prompts still reach the parent; /orchestrator resume repairs on the warm session or /orchestrator retry starts fresh"
+            : label
+              ? `${label} — prompts still reach the parent; ask me to continue`
+              : child?.phase === "starting"
+                ? "Builder starting — prompts still reach the parent; nothing is forwarded automatically"
+                : child?.phase === "settling"
+                  ? "Builder verifying — prompts still reach the parent; the report will wake it"
+                  : child?.phase === "running"
+                    ? "Builder running — prompts still reach the parent; only the parent's scoped steer instruction reaches the Builder"
+                    : "prompts reach the parent Orchestrator; only the parent's scoped steer instruction reaches the Builder";
       out.push({
         id: "orchestrator-input-hint",
         kind: "status",

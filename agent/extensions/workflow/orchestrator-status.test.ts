@@ -27,6 +27,7 @@ import type { OrchestratorChildState } from "./orchestrator-child-controller.ts"
 import type { OrchestratorAttemptEvidence } from "./orchestrator-evidence.ts";
 import {
   beginStop,
+  beginUserPause,
   createOrchestratorRun,
   latestAttempt,
   recordAbort,
@@ -40,6 +41,7 @@ import {
   type OrchestratorRun,
   type OrchestratorRunStep,
 } from "./orchestrator-run.ts";
+import { selectOrchestratorRecovery } from "./orchestrator-recovery.ts";
 import {
   formatOrchestratorStatus,
   formatOrchestratorStatusDetail,
@@ -786,10 +788,87 @@ test("status: a held row is a wait, not a skip or a retry", () => {
     now: 3,
   });
   const action = selectNextAction(statusInput(held));
-  assert.equal(action.kind, "operator_resume");
-  assert.match(action.text, /hold/);
+  assert.equal(action.kind, "wait");
+  assert.match(action.text, /Outstanding waits/);
+  assert.match(action.text, /orchestrator_resume_row/);
+  assert.doesNotMatch(action.text, /resume \d|\/orchestrator resume/);
   const text = formatOrchestratorStatus(statusInput(held));
   assert.match(text, /HELD: custody/);
+});
+
+test("recovery identity: P261 B paused/running with A's older report never claims a matching report", () => {
+  const { run, attemptId: attemptA } = runWithReport();
+  const row = run.rows[0]!;
+  const attemptB = {
+    attemptId: "row-1-attempt-b",
+    kind: "fresh" as const,
+    instruction: "Continue row one.",
+    startedAt: NOW - 1_000,
+    outcome: "running" as const,
+  };
+  const withB: OrchestratorRun = {
+    ...run,
+    phase: "paused",
+    currentRef: "1",
+    rows: [
+      {
+        ...row,
+        retention: undefined,
+        attempts: [...row.attempts, attemptB],
+      } as typeof row,
+    ],
+  };
+  const paused = beginUserPause(withB, {
+    pauseId: "pause-b",
+    source: "composer_escape",
+    now: NOW,
+  });
+  const child: OrchestratorChildState = {
+    phase: "paused",
+    taskId: "row-1",
+    attemptId: "row-1-attempt-b",
+    ref: "1",
+    total: 1,
+    todos: [],
+  };
+  const input = statusInput(paused, { child });
+  const recovery = selectOrchestratorRecovery(input);
+  assert.equal(recovery.kind, "user_pause");
+  assert.equal(recovery.reportMatches, false);
+  assert.equal(recovery.attemptId, "row-1-attempt-b");
+  const action = selectNextAction(input);
+  assert.equal(action.kind, "operator_resume");
+  assert.doesNotMatch(action.text, /A matching report is recorded/);
+  assert.doesNotMatch(action.text, /call orchestrator_accept/i);
+  assert.equal(row.lastReport !== undefined, true);
+  assert.notEqual(attemptA, "row-1-attempt-b");
+});
+
+test("recovery identity: P217 released abort offers capped fresh retry, not a warm report", () => {
+  let run = recordDispatch(baseRun(), {
+    rowRef: "1",
+    instruction: "Do the row.",
+    now: 2_000,
+  });
+  const attemptId = latestAttempt(run.rows[0])!.attemptId;
+  run = recordAbort(run, {
+    rowRef: "1",
+    attemptId,
+    reason: "user abort",
+    render: (identity) =>
+      `Status: aborted\nIdentity: run=${identity.runId} row=${identity.rowRef} attempt=${identity.attemptId} revision=${identity.revision}`,
+    now: 3_000,
+  });
+  const input = statusInput(run);
+  const recovery = selectOrchestratorRecovery(input);
+  assert.equal(recovery.kind, "released_abort");
+  assert.equal(recovery.reportMatches, false);
+  assert.equal(recovery.canWarmResume, false);
+  assert.equal(recovery.canRetry, true);
+  const action = selectNextAction(input);
+  assert.equal(action.kind, "retry");
+  assert.match(action.text, /no warm completion report/i);
+  assert.doesNotMatch(action.text, /A matching report is recorded/);
 });
 
 test("status: an old report on a disposed row is never advertised for acceptance", () => {

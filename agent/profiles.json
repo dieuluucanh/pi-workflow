@@ -105,33 +105,33 @@
       "roles": {
         "planner": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
-          "thinking": "high"
+          "id": "subq-savant-1.4-free",
+          "thinking": "max"
         },
         "explorer": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
-          "thinking": "off"
+          "id": "subq-savant-1.4-free",
+          "thinking": "low"
         },
         "builder": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
+          "id": "subq-savant-1.4-free",
           "thinking": "high"
         },
         "reviewer": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
-          "thinking": "high"
+          "id": "subq-savant-1.4-free",
+          "thinking": "max"
         },
         "orchestrator": {
           "provider": "opencode-go",
-          "id": "hy4-flash-free",
-          "thinking": "high"
+          "id": "subq-savant-1.4-free",
+          "thinking": "max"
         }
       },
       "defaultModel": {
         "provider": "opencode-go",
-        "id": "hy4-flash-free",
+        "id": "subq-savant-1.4-free",
         "thinking": "high"
       }
     },
@@ -163,6 +163,11 @@
           "provider": "command-code",
           "id": "deepseek/deepseek-v4.1-flash",
           "thinking": "max"
+        },
+        "director": {
+          "provider": "command-code",
+          "id": "deepseek/deepseek-v4.1-flash",
+          "thinking": "max"
         }
       },
       "defaultModel": {
@@ -181,18 +186,18 @@
           "thinking": "xhigh"
         },
         "explorer": {
-          "provider": "command-code",
-          "id": "deepseek/deepseek-v4.1-flash",
+          "provider": "opencode-go",
+          "id": "subq-savant-1.4-free",
           "thinking": "low"
         },
         "builder": {
-          "provider": "command-code",
-          "id": "deepseek/deepseek-v4.1-flash",
+          "provider": "opencode-go",
+          "id": "subq-savant-1.4-free",
           "thinking": "high"
         },
         "reviewer": {
-          "provider": "command-code",
-          "id": "deepseek/deepseek-v4.1-flash",
+          "provider": "opencode-go",
+          "id": "subq-savant-1.4-free",
           "thinking": "max"
         },
         "orchestrator": {
@@ -241,6 +246,252 @@
         "provider": "openai-codex",
         "id": "gpt-6.2-sol",
         "thinking": "high"
+      }
+    },
+    {
+      "name": "ai-z8/hy41-flash",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "high"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "medium"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "high"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "high"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "xhigh"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "hy41-flash",
+        "thinking": "medium"
+      }
+    },
+    {
+      "name": "ai-z8/muse-gimmer",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "high"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "medium"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "high"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "high"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "muse-glimmer",
+          "thinking": "xhigh"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "muse-glimmer",
+        "thinking": "medium"
+      }
+    },
+    {
+      "name": "ai-z8/mistral-5-nano",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "high"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "medium"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "high"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "high"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "max"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "mistral-5-nano",
+        "thinking": "medium"
+      }
+    },
+    {
+      "name": "ai-z8/qwen38-fn",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "high"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "low"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "medium"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "high"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "high"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "qwen38-flash-next",
+          "thinking": "xhigh"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "qwen38-flash-next",
+        "thinking": "medium"
+      }
+    },
+    {
+      "name": "ai-z8/hy-mistral",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "xhigh"
+        },
+        "explorer": {
+          "provider": "ai-z8",
+          "id": "auto",
+          "thinking": "medium"
+        },
+        "builder": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "high"
+        },
+        "reviewer": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "xhigh"
+        },
+        "orchestrator": {
+          "provider": "ai-z8",
+          "id": "mistral-5-nano",
+          "thinking": "xhigh"
+        },
+        "director": {
+          "provider": "ai-z8",
+          "id": "hy41-flash",
+          "thinking": "max"
+        }
+      },
+      "defaultModel": {
+        "provider": "ai-z8",
+        "id": "hy41-flash",
+        "thinking": "high"
+      }
+    },
+    {
+      "name": "commandcode/free",
+      "description": "",
+      "roles": {
+        "planner": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "explorer": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "builder": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "reviewer": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "orchestrator": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        },
+        "director": {
+          "provider": "command-code",
+          "id": "stealth/crux-alpha:free",
+          "thinking": "off"
+        }
+      },
+      "defaultModel": {
+        "provider": "command-code",
+        "id": "stealth/crux-alpha:free",
+        "thinking": "off"
       }
     }
   ]

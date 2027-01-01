@@ -26,8 +26,16 @@ import { tmpProject } from "./test-support.ts";
 test(
   "real SDK: agent_before_settle causes a second scripted provider request",
   { timeout: 15_000 },
-  async () => {
+  async (t) => {
     const { cwd, agentDir } = tmpProject();
+    // Hermetic agent dir: the SDK reads credentials from getAgentDir(), and
+    // the real profile is not writable (nor ours to touch) in a sandbox.
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    t.after(() => {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    });
     const faux = fauxProvider();
     const modelRuntime = await ModelRuntime.create();
     modelRuntime.registerNativeProvider(faux.provider);
@@ -93,8 +101,14 @@ test(
 test(
   "real SDK: a report sent after final idle starts exactly one response",
   { timeout: 15_000 },
-  async () => {
+  async (t) => {
     const { cwd, agentDir } = tmpProject();
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    t.after(() => {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    });
     const faux = fauxProvider();
     const modelRuntime = await ModelRuntime.create();
     modelRuntime.registerNativeProvider(faux.provider);

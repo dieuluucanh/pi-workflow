@@ -123,7 +123,7 @@ function binding() {
     },
     buildPrompt: (input) =>
       `row ${input.ref}/${input.total} ${input.taskId}${input.repair ? ` repair:${input.repair}` : ""}`,
-    timeoutMs: 60_000,
+    stallTimeoutMs: 61_000,
     onSettled: (event) => {
       settles.push({ taskId: event.taskId, attemptId: event.attemptId });
     },
@@ -701,4 +701,46 @@ test("a parent-surface no-shell row removes every shell-capable route", () => {
     assert.ok(policy.selection.excludeTools.includes(tool), `${tool} excluded`);
   }
   assert.equal(policy.selection.requiredTools.includes("bash"), false);
+});
+
+test("a persisted worktree manager receives its identity and the orchestrator marker", async () => {
+  const selfExtensionPath = "/fake/workflow/index.ts";
+  const { sdk } = fakeChildSdk({ selfExtensionPath });
+  const entries: Array<{ type: string; data: unknown }> = [];
+  const manager = {
+    appendCustomEntry(type: string, data?: unknown): string {
+      entries.push({ type, data });
+      return `entry-${entries.length}`;
+    },
+    getSessionFile: () => "C:\\sessions\\builder.jsonl",
+  };
+  // The prepared factory appends the immutable identity before creation; the
+  // builder adds only its own marker on top.
+  manager.appendCustomEntry("worktree-node", { nodeId: "builder-abc123" });
+
+  const result = await createOrchestratorBuildChild({
+    context: childContext(NO_SHELL),
+    cwd: "/project",
+    agentDir: "/agent",
+    modelRef: { provider: "p", id: "builder" },
+    findModel: () => ({ provider: "p", id: "builder" }),
+    selfExtensionPath,
+    parentToolSurface: supportedParentToolSurface({
+      tools: ["my-extension-tool"],
+    }),
+    sessionManager: () => manager,
+    sessionId: "wt-root-builder-abc123",
+    loadSdk: async () => sdk,
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(
+    entries.filter((entry) => entry.type === "worktree-node").length,
+    1,
+  );
+  assert.equal(
+    entries.filter((entry) => entry.type === "workflow-orchestrator-child")
+      .length,
+    1,
+  );
+  assert.equal(result.child?.sessionFile, "C:\\sessions\\builder.jsonl");
 });

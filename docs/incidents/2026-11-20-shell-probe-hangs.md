@@ -109,12 +109,21 @@ Terminal Pi session:
    probe* without launching Python.
 4. Run a direct `grep`/`read` → allowed, timeout 120.
 5. Run a non-empty script → allowed.
-6. Trip the guard deliberately twice (invalid `timeout: 0` is the cheap way),
-   confirm the second failure stops the request and `/shell-guard reset` works
-   while idle.
+6. Trip the native budget deliberately three times (a real timeout fixture),
+   confirm shell pauses only then and `/shell-guard reset` works while idle.
 7. Confirm permission/questionnaire dialogs are not affected and a normal
    next prompt works.
 8. For reviewer/explorer coverage, use controlled fixtures — not an unbounded
    live provider loop — and confirm `/review-status`/handoff remains sane.
+
+## Superseding note (2026-12-10)
+
+The stop-budget and the persisted/inherited shell quarantine described above
+were removed. The finite per-call deadline injection and the empty-probe
+refusal remain. A request pauses shell only after **3 native timeouts**; the
+budget is in-memory, never persisted or inherited, and `/shell-guard reset`
+(or a new user prompt) starts it clean. The row-level Orchestrator
+`shellQuarantine` contract is a separate, declared Build-row restriction and is
+unchanged.
 
 Do not claim already-running sessions are protected before the reload.

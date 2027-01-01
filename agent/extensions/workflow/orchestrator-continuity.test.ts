@@ -154,3 +154,96 @@ test("a busy parent keeps the decision and it lands at the next idle boundary", 
   h.fireLast();
   assert.deepEqual(h.sent, ["wake", "review row 1"]);
 });
+
+test("park hides the decision from pending and resumeParked re-arms once without a duplicate send", () => {
+  const h = harness({ maxRetries: 2 });
+  h.continuity.wake({
+    key: KEY,
+    fingerprint: "f1",
+    send: () => h.sent.push("wake"),
+    nudge: "nudge",
+  });
+  assert.deepEqual(h.sent, ["wake"]);
+  const record = h.continuity.pending();
+  assert.ok(record);
+  h.continuity.park();
+  assert.equal(h.continuity.pending(), undefined, "parked is not an active wake");
+  assert.deepEqual(h.continuity.parked(), record, "parked record is retained exactly");
+  assert.equal(h.timers[0]?.cancelled, true, "the parked timer is cancelled");
+  h.fireLast();
+  assert.deepEqual(h.sent, ["wake"], "a parked decision never fires a nudge");
+
+  assert.equal(h.continuity.resumeParked(), true);
+  assert.deepEqual(h.continuity.pending(), record, "the exact decision is active again");
+  assert.equal(h.continuity.parked(), undefined);
+  assert.deepEqual(h.sent, ["wake"], "resume does not send the initial wake again");
+  h.fireLast();
+  assert.deepEqual(h.sent, ["wake", "nudge"], "the re-armed bounded nudge lands once");
+});
+
+test("parking is a no-op with no decision, and cancel drops a parked decision", () => {
+  const h = harness();
+  h.continuity.park();
+  assert.equal(h.continuity.parked(), undefined);
+  assert.equal(h.continuity.resumeParked(), false);
+
+  h.continuity.wake({
+    key: KEY,
+    fingerprint: "f1",
+    send: () => h.sent.push("wake"),
+    nudge: "nudge",
+  });
+  h.continuity.park();
+  h.continuity.cancel();
+  assert.equal(h.continuity.pending(), undefined);
+  assert.equal(h.continuity.parked(), undefined);
+  assert.equal(h.continuity.resumeParked(), false);
+  h.fireLast();
+  assert.deepEqual(h.sent, ["wake"]);
+});
+
+// A05: a throwing transport is one FAILED delivery, not a lost decision and
+// not a crashed timer callback. The bounded retries still run and exhaustion
+// remains actionable exactly once.
+test("a throwing send is bounded and still exhausts once", () => {
+  const exhausted: Array<{ key: ContinuityKey; attempts: number }> = [];
+  const timers: Array<{ run: () => void; cancelled: boolean }> = [];
+  const continuity = createOrchestratorContinuity({
+    send: () => {
+      throw new Error("transport down");
+    },
+    isIdle: () => true,
+    delayMs: 10,
+    maxRetries: 1,
+    schedule: (run) => {
+      const entry = { run, cancelled: false };
+      timers.push(entry);
+      return {
+        cancel: () => {
+          entry.cancelled = true;
+        },
+      };
+    },
+    onExhausted: (key, attempts) => exhausted.push({ key, attempts }),
+  });
+  assert.doesNotThrow(() =>
+    continuity.wake({
+      key: KEY,
+      fingerprint: "f1",
+      send: () => {
+        throw new Error("wake transport down");
+      },
+      nudge: "nudge",
+    }),
+  );
+  const fire = () => {
+    const timer = timers[timers.length - 1];
+    assert.ok(timer);
+    if (!timer.cancelled) timer.run();
+  };
+  assert.doesNotThrow(fire); // nudge attempt throws, but is bounded
+  assert.doesNotThrow(fire); // exhaustion
+  assert.equal(exhausted.length, 1);
+  assert.equal(exhausted[0]?.attempts, 1);
+  assert.equal(continuity.pending(), undefined);
+});

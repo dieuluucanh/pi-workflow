@@ -17,6 +17,51 @@ import * as path from "node:path";
 import { promisify } from "node:util";
 import type { WorkflowTabEditor } from "./tab-editor.ts";
 import type { ParentToolSurface } from "./parent-tool-composition.ts";
+import type { StallTimerFactory } from "./stall-watch.ts";
+
+/** Deterministic clock/timer pair for watchdog tests (no real waits). */
+export interface FakeClock {
+  now(): number;
+  setTimer: StallTimerFactory;
+  advance(ms: number): void;
+  pending(): number;
+}
+
+export function makeFakeClock(): FakeClock {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map<number, { at: number; run: () => void }>();
+  const setTimer: StallTimerFactory = (run, ms) => {
+    const id = ++seq;
+    timers.set(id, { at: now + Math.max(1, ms), run });
+    return {
+      cancel: () => {
+        timers.delete(id);
+      },
+    };
+  };
+  const advance = (ms: number): void => {
+    const target = now + Math.max(0, ms);
+    for (;;) {
+      let dueId: number | undefined;
+      let dueAt = Number.POSITIVE_INFINITY;
+      for (const [id, timer] of timers) {
+        if (timer.at <= target && timer.at < dueAt) {
+          dueId = id;
+          dueAt = timer.at;
+        }
+      }
+      if (dueId === undefined) break;
+      const due = timers.get(dueId);
+      timers.delete(dueId);
+      if (!due) continue;
+      now = Math.max(now, due.at);
+      due.run();
+    }
+    now = target;
+  };
+  return { now: () => now, setTimer, advance, pending: () => timers.size };
+}
 
 // ── Plan fixtures ────────────────────────────────────────────────────
 
@@ -251,6 +296,19 @@ export interface FakeCapture {
   currentModel: { provider: string; id: string; thinking?: string } | undefined;
   /** The modelRef `createAgentSession` was asked to run (launch model). */
   createdWith: { provider: string; id: string; thinking?: string } | undefined;
+  /** Every `SessionManager.create(cwd, sessionDir, {id, parentSession})` call. */
+  sessionManagerCreates: Array<{
+    cwd: string;
+    sessionDir?: string;
+    id: string;
+    parentSession?: string;
+  }>;
+  /** Names appended through the created manager's `appendSessionInfo`. */
+  sessionInfo: string[];
+  /** Custom entries appended through the created manager. */
+  customEntries: Array<{ customType: string; data: unknown }>;
+  /** The most recent created manager's `getSessionFile()` path. */
+  sessionFile?: string;
 }
 
 /** Built-in tool names the SDK registers before the allowlist is applied. */
@@ -285,6 +343,8 @@ export function fakeSdk(script: {
   runtime?: unknown;
   /** Make the child's first prompt reject with this value (preflight-style). */
   failPrompt1?: unknown;
+  /** Per-prompt failures (index 0 = first attempt); `failPrompt1` is the fallback. */
+  failPrompts?: ReadonlyArray<unknown>;
   /** Text the fake review_bash backend returns (used by shell-guard tests). */
   bashResultText?: string;
   /**
@@ -319,13 +379,54 @@ export function fakeSdk(script: {
     setModelCalls: [],
     currentModel: undefined,
     createdWith: undefined,
+    sessionManagerCreates: [],
+    sessionInfo: [],
+    customEntries: [],
+    sessionFile: undefined,
   };
   const sdk = {
     ModelRuntime: { create: async () => script.runtime ?? {} },
     DefaultResourceLoader: class {
       async reload() {}
     },
-    SessionManager: { inMemory: () => ({}) },
+    SessionManager: {
+      inMemory: () => ({}),
+      create: (
+        cwd: string,
+        sessionDir?: string,
+        options?: { id?: string; parentSession?: string },
+      ) => {
+        const id = options?.id ?? "session";
+        const sessionFile = sessionDir
+          ? path.join(
+              sessionDir,
+              `${new Date().toISOString().replace(/[:.]/g, "-")}_${id}.jsonl`,
+            )
+          : undefined;
+        capture.sessionManagerCreates.push({
+          cwd,
+          ...(sessionDir === undefined ? {} : { sessionDir }),
+          id,
+          ...(options?.parentSession === undefined
+            ? {}
+            : { parentSession: options.parentSession }),
+        });
+        capture.sessionFile = sessionFile;
+        return {
+          appendSessionInfo(name: string): string {
+            capture.sessionInfo.push(name);
+            return `info-${capture.sessionInfo.length}`;
+          },
+          appendCustomEntry(customType: string, data?: unknown): string {
+            capture.customEntries.push({ customType, data });
+            return `entry-${capture.customEntries.length}`;
+          },
+          getSessionFile(): string | undefined {
+            return sessionFile;
+          },
+        };
+      },
+    },
     // Isolated sessions require in-memory settings; the fake mirrors the real
     // SDK surface so `createIsolatedSession`'s preflight passes.
     SettingsManager: { inMemory: () => ({}) },
@@ -471,7 +572,11 @@ export function fakeSdk(script: {
           },
           prompt: async (text: string) => {
             capture.prompts.push(text);
-            if (script.failPrompt1 !== undefined) throw script.failPrompt1;
+            const attemptFail =
+              script.failPrompts?.[capture.prompts.length - 1];
+            const fail =
+              attemptFail !== undefined ? attemptFail : script.failPrompt1;
+            if (fail !== undefined) throw fail;
             beginPass();
             emit({
               type: "tool_execution_start",
@@ -756,8 +861,14 @@ export interface FakePi {
   getActiveTools(): string[];
   setActiveTools(tools: string[]): void;
   getAllTools(): unknown[];
+  getSettings(): Record<string, unknown>;
   getFlagValue(name: string): FlagValue;
   setModel(model: unknown): void;
+  getCurrentModel?():
+    | { provider: string; id: string; thinking?: string }
+    | undefined;
+  getThinkingLevel?(): string | undefined;
+  setThinkingLevel?(level: string): void;
   sendMessage(content: unknown, options?: unknown): void;
   sendUserMessage(content: unknown, options?: unknown): void;
   exec(
@@ -777,8 +888,32 @@ export interface FakePi {
   emit(event: string, payload?: unknown, ctx?: unknown): Promise<unknown[]>;
 }
 
-export function makeFakePi(over: { activeTools?: string[] } = {}): FakePi {
+/**
+ * A scripted append outcome. `before` throws without recording the entry (the
+ * durable write never happened). `after` records the entry in memory and then
+ * throws: this models the SDK's uncertain outcome, where memory rolls back but
+ * the file may already hold the line. `torn` records the entry but reports a
+ * write failure, so a reader may see it while the writer believes it failed.
+ */
+export type AppendEntryFault = "before" | "after" | "torn" | "silent";
+
+export interface FakePiOptions {
+  activeTools?: string[];
+  /** Effective settings returned by pi.getSettings(). */
+  settings?: Record<string, unknown>;
+  model?: { provider: string; id: string; thinking?: string };
+  thinkingLevel?: string;
+  /** Called for every append; the call index starts at 0. */
+  appendEntryFault?: (
+    type: string,
+    data: unknown,
+    index: number,
+  ) => AppendEntryFault | undefined;
+}
+
+export function makeFakePi(over: FakePiOptions = {}): FakePi {
   const handlers = new Map<string, EventHandler[]>();
+  let appendCount = 0;
   const busHandlers = new Map<string, Array<(payload: unknown) => unknown>>();
   const commands: FakePi["commands"] = {};
   const shortcuts: FakePi["shortcuts"] = {};
@@ -786,6 +921,8 @@ export function makeFakePi(over: { activeTools?: string[] } = {}): FakePi {
   const entries: FakePi["entries"] = [];
   const sent: FakePi["sent"] = [];
   const timeline: FakePi["timeline"] = [];
+  let thinkingLevel =
+    over.thinkingLevel ?? over.model?.thinking ?? "medium";
   const pi: FakePi = {
     handlers,
     commands,
@@ -795,7 +932,13 @@ export function makeFakePi(over: { activeTools?: string[] } = {}): FakePi {
     sent,
     timeline,
     activeTools: over.activeTools ?? ["read", "write", "edit", "bash"],
-    model: undefined,
+    model: over.model
+      ? {
+          provider: over.model.provider,
+          id: over.model.id,
+          thinking: over.model.thinking ?? thinkingLevel,
+        }
+      : undefined,
     on(event, handler) {
       const list = handlers.get(event) ?? [];
       list.push(handler);
@@ -816,7 +959,20 @@ export function makeFakePi(over: { activeTools?: string[] } = {}): FakePi {
     registerMessageRenderer() {},
     registerMarkdownTransformer() {},
     appendEntry(type, data) {
+      const index = appendCount;
+      appendCount += 1;
+      const fault = over.appendEntryFault?.(type, data, index);
+      if (fault === "before") {
+        throw new Error(`scripted append failure before write (${type})`);
+      }
+      if (fault === "silent") {
+        // A lost append: the call reports success but nothing is durable.
+        return;
+      }
       entries.push({ type, data });
+      if (fault === "after" || fault === "torn") {
+        throw new Error(`scripted append failure after write (${type})`);
+      }
     },
     getActiveTools() {
       return [...pi.activeTools];
@@ -828,11 +984,51 @@ export function makeFakePi(over: { activeTools?: string[] } = {}): FakePi {
     getAllTools() {
       return [];
     },
+    getSettings() {
+      return structuredClone(over.settings ?? {});
+    },
     getFlagValue() {
       return undefined;
     },
     setModel(model) {
       pi.model = model;
+      const record = model as { thinking?: unknown } | undefined;
+      if (typeof record?.thinking === "string" && record.thinking) {
+        thinkingLevel = record.thinking;
+      }
+    },
+    getCurrentModel() {
+      const current = pi.model as
+        | { provider?: string; id?: string; thinking?: string }
+        | undefined;
+      if (
+        !current ||
+        typeof current.provider !== "string" ||
+        typeof current.id !== "string"
+      ) {
+        return undefined;
+      }
+      return {
+        provider: current.provider,
+        id: current.id,
+        thinking:
+          typeof current.thinking === "string" && current.thinking
+            ? current.thinking
+            : thinkingLevel,
+      };
+    },
+    getThinkingLevel() {
+      return thinkingLevel;
+    },
+    setThinkingLevel(level) {
+      if (typeof level !== "string" || !level) return;
+      thinkingLevel = level;
+      const current = pi.model as
+        | { provider?: string; id?: string; thinking?: string }
+        | undefined;
+      if (current && typeof current === "object") {
+        pi.model = { ...current, thinking: level };
+      }
     },
     sendMessage(content, options) {
       sent.push({ content, options });
@@ -993,6 +1189,8 @@ export interface FakeCtxOptions {
   /** Host mode; one-shot print/JSON cannot receive an async report. */
   mode?: "tui" | "rpc" | "print" | "json";
   branch?: unknown[];
+  /** Optional full session tree for branch/rewind restoration tests. */
+  tree?: unknown;
   selectAnswer?: string | undefined;
   /** Per-dialog answers, consumed in order before falling back to selectAnswer. */
   selectAnswers?: Array<string | undefined>;
@@ -1094,6 +1292,7 @@ export function makeFakeCtx(over: FakeCtxOptions) {
       getBranch: () => over.branch ?? [],
       buildContextEntries: () => over.branch ?? [],
       getLeafEntry: () => (over.branch ?? []).at(-1),
+      getTree: () => over.tree ?? [],
     },
     async navigateTree(id: string, options?: unknown) {
       navigations.push({ id, options });
@@ -1677,4 +1876,63 @@ export function supportedParentToolSurface(over: {
     activeTools: names,
     capturedAt: Date.now(),
   };
+}
+
+/** A fake Pi whose event bus has only the real SDK methods. */
+export function makeSdkContractFakePi(over: FakePiOptions = {}): FakePi {
+  const pi = makeFakePi(over);
+  delete (pi.events as any).listenerCount;
+  return pi;
+}
+
+export interface FakePlannotatorHostOptions {
+  phase?: "idle" | "planning" | "executing";
+  statusResponse?: "handled" | "unavailable" | "error" | "silent";
+  reviewId?: string;
+  /** When supplied, returned as the handled review-status result. */
+  reviewStatus?: unknown;
+}
+
+/** Register the exact request/response shapes used by PLannotator 0.29.x. */
+export function registerFakePlannotatorHost(
+  pi: FakePi,
+  options: FakePlannotatorHostOptions = {},
+): { requests: any[] } {
+  const requests: any[] = [];
+  let reviewSeq = 0;
+  pi.events.on("plannotator:request", (raw) => {
+    const request = raw as any;
+    requests.push(request);
+    if (request?.action === "plan-mode" && request.payload?.mode === "status") {
+      if (options.statusResponse === "silent") return;
+      if (options.statusResponse === "unavailable") {
+        request.respond?.({ status: "unavailable", error: "context not ready" });
+        return;
+      }
+      if (options.statusResponse === "error") {
+        request.respond?.({ status: "error", error: "scripted status error" });
+        return;
+      }
+      request.respond?.({
+        status: "handled",
+        result: { phase: options.phase ?? "idle" },
+      });
+      return;
+    }
+    if (request?.action === "plan-review") {
+      const reviewId = options.reviewId ?? `review-${++reviewSeq}`;
+      request.respond?.({
+        status: "handled",
+        result: { status: "pending", reviewId },
+      });
+      return;
+    }
+    if (request?.action === "review-status") {
+      request.respond?.({
+        status: "handled",
+        result: options.reviewStatus ?? { status: "pending" },
+      });
+    }
+  });
+  return { requests };
 }

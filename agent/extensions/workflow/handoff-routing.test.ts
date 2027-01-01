@@ -494,3 +494,290 @@ test("route: an Orchestrator selection consumes the start kind; legacy receipts 
   assert.ok(parsed);
   assert.equal(parsed!.receipts.at(-1)?.route, "orchestrator-prepare");
 });
+
+test("Director: the third destination routes to director-start only with proven origin", () => {
+  assert.equal(isHandoffDestination("director"), true);
+  assert.equal(isHandoffDestination("someday"), false);
+  // A plain (non-Director) approval cannot select Director: the destination
+  // requires proven Director authoring origin, never a filename or stale flag.
+  const plainSelect = selectHandoffDestination(approved(), "director", 1_200);
+  assert.equal(plainSelect.ok, false);
+  if (plainSelect.ok) return;
+  assert.match(plainSelect.error, /Director origin/);
+
+  // A proven Director-origin decision routes to director-start.
+  const selected = selectHandoffDestination(
+    approved({ origin: "director" } as never),
+    "director",
+    1_200,
+  );
+  assert.equal(selected.ok, true);
+  if (!selected.ok) return;
+  const began = beginHandoffRoute(selected.decision, {
+    now: 1_250,
+    destination: "director",
+    planHash: BASE.planHash,
+  });
+  assert.equal(began.ok, true);
+  if (!began.ok) return;
+  assert.equal(began.route.kind, "director-start");
+  const consumed = consumeHandoffRoute(began.decision, {
+    now: 1_300,
+    route: "director-start",
+  });
+  assert.equal(consumed.ok, true);
+  if (!consumed.ok) return;
+  assert.equal(consumed.decision.state, "consumed");
+  assert.equal(consumed.decision.receipts.at(-1)?.route, "director-start");
+});
+
+test("approval boundary: ordinary approvals route to Build/Orchestrator; Director origin cannot cross", () => {
+  // Ordinary decision: Build and Orchestrator remain valid explicit choices.
+  const toBuild = selectHandoffDestination(approved(), "build", 1_200);
+  assert.equal(toBuild.ok, true);
+  const toOrch = selectHandoffDestination(approved(), "orchestrator", 1_200);
+  assert.equal(toOrch.ok, true);
+
+  // Proven Director decision: only the Director destination is allowed in
+  // either direction — it cannot be routed to Build or Orchestrator.
+  const directorApproved = approved({ origin: "director" } as never);
+  const toBuildFromDirector = selectHandoffDestination(
+    directorApproved,
+    "build",
+    1_200,
+  );
+  assert.equal(toBuildFromDirector.ok, false);
+  if (toBuildFromDirector.ok) return;
+  assert.match(toBuildFromDirector.error, /only routes to Director/);
+
+  const toOrchFromDirector = selectHandoffDestination(
+    directorApproved,
+    "orchestrator",
+    1_200,
+  );
+  assert.equal(toOrchFromDirector.ok, false);
+
+  // beginHandoffRoute re-checks the boundary inside the queued route.
+  const directorSelected = selectHandoffDestination(
+    directorApproved,
+    "director",
+    1_200,
+  );
+  assert.equal(directorSelected.ok, true);
+  if (!directorSelected.ok) return;
+  const crossRoute = beginHandoffRoute(directorSelected.decision, {
+    now: 1_250,
+    destination: "build",
+    planHash: BASE.planHash,
+  });
+  assert.equal(crossRoute.ok, false);
+});
+
+// ── Director origin provenance (plan step 3) ─────────────────────────
+
+test("codec: a Director-origin decision round-trips its provenance", () => {
+  const decision = created({ origin: "director" } as never);
+  assert.equal(decision.origin, "director");
+  const parsed = parseHandoffDecision(JSON.parse(JSON.stringify(decision)));
+  assert.equal(parsed?.origin, "director", "origin survives a reload");
+
+  const plain = created();
+  assert.equal(plain.origin, undefined, "ordinary plans carry no origin");
+  assert.equal(parseHandoffDecision(JSON.parse(JSON.stringify(plain)))?.origin, undefined);
+});
+
+test("codec: an unrecognized origin rejects the record, never downgrades it", () => {
+  const decision = created();
+  assert.equal(
+    parseHandoffDecision({ ...decision, origin: "somewhere-else" }),
+    undefined,
+  );
+  assert.equal(parseHandoffDecision({ ...decision, origin: true }), undefined);
+});
+
+test("codec: a Director approval records the internal selection as 'approval'", () => {
+  const decision = created({ origin: "director" } as never);
+  const approval = approveHandoffPlan(decision, { now: 1_100, via: "native" });
+  assert.equal(approval.ok, true);
+  if (!approval.ok) return;
+  const selected = selectHandoffDestination(
+    approval.decision,
+    "director",
+    1_200,
+    "approval",
+  );
+  assert.equal(selected.ok, true);
+  if (!selected.ok) return;
+  assert.equal(selected.decision.destination, "director");
+  assert.equal(selected.decision.selection?.via, "approval");
+
+  const parsed = parseHandoffDecision(JSON.parse(JSON.stringify(selected.decision)));
+  assert.deepEqual(parsed, selected.decision, "the selection receipt round-trips");
+  const route = handoffRouteFor(parsed!);
+  assert.equal(route?.kind, "director-start");
+
+  const began = beginHandoffRoute(parsed!, {
+    now: 1_300,
+    destination: "director",
+    planHash: parsed!.planHash,
+  });
+  assert.equal(began.ok, true);
+  if (!began.ok) return;
+  assert.equal(began.route.kind, "director-start");
+  const consumed = consumeHandoffRoute(began.decision, {
+    now: 1_400,
+    route: "director-start",
+  });
+  assert.equal(consumed.ok, true);
+  if (!consumed.ok) return;
+  assert.equal(consumed.decision.receipts.at(-1)?.route, "director-start");
+});
+
+test("codec: a destination-less approval is still rejected (no synthesized consent)", () => {
+  const decision = created({ origin: "director" } as never);
+  const approval = approveHandoffPlan(decision, { now: 1_100, via: "native" });
+  assert.equal(approval.ok, true);
+  if (!approval.ok) return;
+  assert.equal(
+    parseHandoffDecision({ ...approval.decision, destination: undefined }),
+    undefined,
+    "an approved record without a destination is corrupt, origin or not",
+  );
+});
+
+import { attachDirectorRoster } from "./handoff-routing.ts";
+
+test("a roster is carried beside the exact plan body", () => {
+  const created = createHandoffDecision({
+    planPath: "/p/plan.md",
+    planHash: "h",
+    sessionRef: "s",
+    reviewCycleId: 0,
+    source: "manual",
+    presenter: "native",
+    reviewOwned: false,
+    now: 1,
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  const attached = attachDirectorRoster(
+    created.decision,
+    [{ text: "M1" }, { text: "M2" }],
+    "# roadmap",
+    { maxMilestones: 4 },
+  );
+  assert.equal(attached.ok, true);
+  if (!attached.ok) return;
+  const parsed = parseHandoffDecision(attached.decision);
+  assert.equal(parsed?.roster?.count, 2);
+  assert.ok(parsed?.roster?.bodyHash);
+  // A malformed PRESENT roster rejects the whole decision.
+  assert.equal(
+    parseHandoffDecision({
+      ...attached.decision,
+      roster: {
+        version: 1,
+        rosterSha256: "a".repeat(64),
+        bodyHash: "b".repeat(64),
+        count: 9,
+        milestones: [],
+      },
+    }),
+    undefined,
+  );
+});
+
+import { planHash } from "./utils.ts";
+
+test("approval refuses a roster that no longer matches the shown plan", () => {
+  const created = createHandoffDecision({
+    planPath: "/p/plan.md",
+    planHash: planHash("# roadmap"),
+    sessionRef: "s",
+    reviewCycleId: 0,
+    source: "manual",
+    presenter: "native",
+    reviewOwned: false,
+    now: 1,
+  });
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  const attached = attachDirectorRoster(
+    created.decision,
+    [{ text: "M1" }, { text: "M2" }],
+    "# roadmap",
+    { maxMilestones: 4 },
+  );
+  assert.equal(attached.ok, true);
+  if (!attached.ok) return;
+  const parsed = parseHandoffDecision(attached.decision);
+  assert.ok(parsed);
+  // The exact pair approves.
+  assert.equal(approveHandoffPlan(parsed, { now: 2, via: "native" }).ok, true);
+  // A roster-only revision (same body) is refused.
+  const tampered = {
+    ...parsed,
+    roster: { ...parsed.roster!, count: 9 },
+  };
+  assert.equal(
+    approveHandoffPlan(tampered, { now: 2, via: "native" }).ok,
+    false,
+  );
+  // A body-only revision is refused too.
+  assert.equal(
+    approveHandoffPlan(parsed, {
+      now: 2,
+      via: "native",
+      planHash: "different",
+    }).ok,
+    false,
+  );
+});
+
+import { directorRosterEntitled } from "./handoff-routing.ts";
+
+test("a roster is entitled only to its exact body and reviewed identity", () => {
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: false,
+      roster: undefined,
+    }),
+    false,
+  );
+  // Unreviewed body: the human gate is the authority, the pair is still shown.
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: false,
+      roster: { bodyHash: "b", rosterSha256: "r" },
+    }),
+    true,
+  );
+  // Reviewed body: a roster that was not the reviewed one is not entitled.
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: true,
+      roster: { bodyHash: "b", rosterSha256: "r" },
+    }),
+    false,
+  );
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: true,
+      roster: { bodyHash: "b", rosterSha256: "r", reviewedSha256: "r" },
+    }),
+    true,
+  );
+  // A roster from another body never travels.
+  assert.equal(
+    directorRosterEntitled({
+      bodyHash: "b",
+      bodyReviewed: false,
+      roster: { bodyHash: "c", rosterSha256: "r" },
+    }),
+    false,
+  );
+});

@@ -40,6 +40,7 @@ import {
   type CreateReviewSessionOptions,
   type CreateReviewSessionResult,
   type ReviewChildSession,
+  type ReviewFailure,
   type ReviewFallbackModel,
   type ReviewModeConfig,
   type ReviewPassResult,
@@ -55,8 +56,18 @@ import {
   ReviewTranscript as Transcript,
 } from "./review.ts";
 import { appendProviderAuthHint } from "./review-providers.ts";
-import { isRecoverableProviderFailure } from "./review-recovery.ts";
+import {
+  classifyReviewFailureKind,
+  isModelSwitchWorthyFailure,
+  sanitizeReviewErrorText,
+} from "./review-recovery.ts";
+import {
+  createReviewIdleWatch,
+  type ReviewIdleWatch,
+  type ReviewIdleWatchInput,
+} from "./review-idle-watch.ts";
 import { createReviewTools } from "./review-tools.ts";
+import type { WorktreePrepared } from "./worktree-session.ts";
 import {
   createShellGuardRecovery,
   DEFAULT_SHELL_LIMITS,
@@ -74,6 +85,18 @@ import {
 function readEventType(event: unknown): string {
   const type = (event as { type?: unknown } | undefined)?.type;
   return typeof type === "string" ? type : "";
+}
+
+/** `toolCallId` from a tool-execution event, or "" when absent. */
+function readEventToolCallId(event: unknown): string {
+  const id = (event as { toolCallId?: unknown } | undefined)?.toolCallId;
+  return typeof id === "string" ? id : "";
+}
+
+/** `toolName` from a tool-execution event, when it is a string. */
+function readEventToolName(event: unknown): string | undefined {
+  const name = (event as { toolName?: unknown } | undefined)?.toolName;
+  return typeof name === "string" ? name : undefined;
 }
 
 /**
@@ -107,8 +130,15 @@ export interface ReviewRuntimeDeps {
   reviewerModel: () =>
     | { provider: string; id: string; thinking: string }
     | undefined;
+  /** Which layer resolved the reviewer (`profile:<name>`, `role:reviewer`, ...). */
+  reviewerModelSource?: () => string | undefined;
   /** Automatic fallback models for provider recovery (parent, base reviewer, base planner). */
   fallbackReviewerModels?: () => readonly ReviewFallbackModel[];
+  /**
+   * Idle-watch seam (tests inject a deterministic clock/timer). Defaults to
+   * `createReviewIdleWatch`; the production timer is `unref()`ed.
+   */
+  idleWatchFactory?: (input: ReviewIdleWatchInput) => ReviewIdleWatch;
   /** Resolve a model from the parent's registry. */
   findModel: (provider: string, id: string) => unknown;
   /**
@@ -138,6 +168,11 @@ export interface ReviewRuntimeDeps {
    * block alone, as before.
    */
   plannerManifest?: () => string;
+  /**
+   * Bounded project-memory brief for the reviewer (current applicable facts
+   * only). Optional: absent keeps the prompt unchanged.
+   */
+  memoryBrief?: () => string | undefined;
   /**
    * Resolved reviewer guidance (review-prompt.md, else the built-in default).
    * A function, not a string: the user can edit the file between rounds.
@@ -169,6 +204,24 @@ export interface ReviewRuntimeDeps {
   onTranscriptOps?: (ops: ReviewTranscriptOp[]) => void;
   /** Injected in tests. */
   loadSdk?: ReviewSdkLoader;
+  /** Optional durable session-worktree seam (opt-in). */
+  worktree?: {
+    prepare: () => WorktreePrepared;
+  };
+  /**
+   * Display-only diagnostic for a prepare fallback. Any thrown error degrades
+   * the reviewer to the legacy in-memory session with one warning.
+   */
+  appendWorktreeDiagnostic?: (input: {
+    scope: "reviewer" | "builder";
+    message: string;
+  }) => void;
+  /**
+   * Memory-only nested-run lease for a Director-owned reviewer. The owning
+   * instance publishes topology/control on it so the Director can pause and
+   * resume this reviewer without seeing its raw session.
+   */
+  nestedRunLease?: import("./director-nested-run-port.ts").NestedRunPortLease;
 }
 
 /**
@@ -190,6 +243,8 @@ export interface ReviewPriorRound {
 export interface RunRoundInput {
   planText: string;
   planPath: string;
+  /** The ordered roster proposed beside the plan body, rendered to the Reviewer. */
+  rosterContext?: string;
   round: number;
   /** Findings from the previous round, so pass 2 can assert they were fixed. */
   previousFindings?: ReviewFinding[];
@@ -246,7 +301,7 @@ export interface ReviewRuntime {
    */
   sendUserMessage(text: string, images?: unknown[]): Promise<boolean>;
   /** Abort and release everything (approve / reload / shutdown). */
-  teardown(): Promise<void>;
+  teardown(reason?: "accepted" | "cancelled"): Promise<void>;
 }
 
 export interface ReviewModelSwitchResult {
@@ -380,10 +435,14 @@ export function renderPriorRoundSection(
 export function buildPass1Prompt(input: {
   planPath: string;
   planText: string;
+  /** The ordered roster proposed beside the plan body, when authored. */
+  rosterContext?: string;
   reviewPrompt: string;
   contextBlock: string;
   /** Planner-context manifest (step 8): inventory + recon, trusted by default. */
   manifest?: string;
+  /** Bounded project-memory brief: current applicable facts only. */
+  memoryBrief?: string;
   previousFindings?: ReviewFinding[];
   /** Previous round's notes + the Planner's responses (Planner↔Reviewer loop). */
   priorRound?: ReviewPriorRound;
@@ -441,6 +500,10 @@ export function buildPass1Prompt(input: {
     parts.push("", input.manifest.trim());
   }
 
+  if (input.memoryBrief && input.memoryBrief.trim()) {
+    parts.push("", input.memoryBrief.trim());
+  }
+
   if (input.contextBlock.trim()) {
     parts.push(
       "",
@@ -464,6 +527,18 @@ export function buildPass1Prompt(input: {
     input.planText,
     "```",
   );
+
+  if (input.rosterContext?.trim()) {
+    parts.push(
+      "",
+      "## Milestone roster proposed beside the plan",
+      "",
+      input.rosterContext.trim(),
+      "",
+      "Audit its coverage, order and consistency with the plan body. It carries",
+      "no execution authority; the human approves the exact pair.",
+    );
+  }
 
   if (input.previousFindings && input.previousFindings.length > 0) {
     parts.push(
@@ -576,6 +651,7 @@ export function buildPass2Prompt(input: {
 
 export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
   let session: ReviewChildSession | undefined;
+  let worktreePrepared: WorktreePrepared | undefined;
   let state: ReviewState | undefined;
   let transcript: Transcript | undefined;
   let gate: ReviewRoundGate = createReviewRoundGate();
@@ -604,27 +680,29 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
    * created with the parent's model object; switching back to that same target
    * reuses it rather than resolving the same reference twice.
    */
-  const resolvedParentModels = new Map<string, object | null>();
+  const resolvedParentModels = new Map<string, object>();
   const findParentModel = (
     provider: string,
     id: string,
   ): object | undefined => {
     const key = `${provider}\u0000${id}`;
-    if (resolvedParentModels.has(key)) {
-      return resolvedParentModels.get(key) ?? undefined;
-    }
-    let found: object | null = null;
+    const cached = resolvedParentModels.get(key);
+    if (cached !== undefined) return cached;
     try {
       // The parent registry hands back an opaque provider model object. A
       // non-object answer is treated as "not pre-resolved" so the child
       // resolves the model in its own runtime (the supported fallback path).
+      // Negative lookups are deliberately NOT memoized: a later round on the
+      // same runtime must see a newly registered model.
       const value: unknown = deps.findModel(provider, id);
-      found = value !== null && typeof value === "object" ? value : null;
+      if (value !== null && typeof value === "object") {
+        resolvedParentModels.set(key, value);
+        return value;
+      }
     } catch {
-      found = null;
+      /* fall through to the child runtime lookup */
     }
-    resolvedParentModels.set(key, found);
-    return found ?? undefined;
+    return undefined;
   };
   /** True while `runRound` is in flight (gates prompt routing). */
   let roundActive = false;
@@ -727,6 +805,17 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
    * `review_pass_done` or the end of its run arrives — see `runPass()`.
    */
   let settleCount = 0;
+  /** The current pass's idle watch, if one is armed. Runtime-scoped so the
+   * subscriber (installed in `ensureSession`) can feed it events. */
+  let activeIdleWatch: ReviewIdleWatch | undefined;
+  /** Last observed child event type, for the stalled reason/failure provenance. */
+  let lastChildEventType = "";
+  /**
+   * Incremented for every pass. A deferred `agent_end` fallback scheduled in an
+   * older pass must not settle a newer one (the previous pass's zero-delay
+   * timer can fire after the next pass captured its baseline).
+   */
+  let settlePassGeneration = 0;
   let settleWaiters: Array<() => void> = [];
 
   // Request-scoped shell guard for the reviewer child. A warm child is reused
@@ -829,12 +918,14 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
   }
 
   /** Why a pass stopped waiting. */
-  type PassStop = "passDone" | "settled" | "timeout" | "aborted" | "error";
+  type PassStop = "passDone" | "settled" | "timeout" | "stalled" | "aborted" | "error";
 
   interface PassOutcome {
     submitted: ReviewSubmitPayloadLike | undefined;
     passDone: ReviewPassResult | undefined;
     stop: PassStop;
+    /** Last child event type the pass observed (for the stalled reason). */
+    lastEvent?: string;
     /** Set only when `stop === "error"`. */
     error?: unknown;
   }
@@ -861,6 +952,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     send: () => Promise<void>,
   ): Promise<PassOutcome> {
     const baseline = settleCount;
+    settlePassGeneration += 1;
     // undefined ⇒ no cap (default): the pass ends on passDone/settle/abort/error.
     const remaining = (): number | undefined =>
       deadline === undefined ? undefined : Math.max(1, deadline - Date.now());
@@ -869,6 +961,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     // settles. Otherwise their timers (up to `timeoutMs`, 5 minutes by
     // default) stay referenced and keep the process alive after the round.
     const waitAbort = new AbortController();
+    let idleWatch: ReviewIdleWatch | undefined;
 
     const stop = await new Promise<PassStop>((resolve) => {
       let done = false;
@@ -877,6 +970,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       const finish = (s: PassStop): void => {
         if (done) return;
         done = true;
+        idleWatch?.cancel();
+        if (activeIdleWatch === idleWatch) activeIdleWatch = undefined;
         if (timer !== undefined) clearTimeout(timer);
         rc.signal.removeEventListener("abort", onAbort);
         waitAbort.abort();
@@ -888,6 +983,17 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       }
       const cap = remaining();
       if (cap !== undefined) timer = setTimeout(() => finish("timeout"), cap);
+      const idleMs = config().idleTimeoutMs;
+      if (idleMs > 0) {
+        idleWatch = (deps.idleWatchFactory ?? createReviewIdleWatch)({
+          windowMs: idleMs,
+          onIdle: (last) => {
+            if (last) lastChildEventType = last;
+            finish("stalled");
+          },
+        });
+        activeIdleWatch = idleWatch;
+      }
       rc.signal.addEventListener("abort", onAbort, { once: true });
       void gate.waitForPassDone(remaining(), waitAbort.signal).then((result) => {
         if (result) finish("passDone");
@@ -914,22 +1020,43 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         "warning",
       );
     }
+    if (stop === "stalled") {
+      deps.log(
+        `pass ${pass} produced no event for ${Math.round(
+          config().idleTimeoutMs / 1000,
+        )}s — continuing with ${
+          submitted ? "the submitted plan" : "the author's plan"
+        }.`,
+        "warning",
+      );
+    }
     return {
       submitted,
       passDone,
       stop,
+      ...(idleWatch?.lastEvent() || lastChildEventType
+        ? { lastEvent: idleWatch?.lastEvent() || lastChildEventType }
+        : {}),
       ...(sendError === undefined ? {} : { error: sendError }),
     };
   }
 
   /** Release the child session and its round state (step 10). Never throws. */
-  async function disposeSession(options: { keepRoundController?: boolean } = {}): Promise<void> {
+  async function disposeSession(options: {
+    keepRoundController?: boolean;
+    reason?: "accepted" | "cancelled";
+  } = {}): Promise<void> {
     // Invalidate any in-flight startup FIRST, synchronously: the bootstrap may
     // still be awaiting the SDK or `createAgentSession`. Clearing `starting`
     // lets a later, valid lifetime boot again; the stale promise is left to
     // observe the generation change and dispose its own late session.
     lifetime += 1;
     starting = undefined;
+    // Terminal, first-wins: a handoff passes "accepted"; every other path is a
+    // cancellation. A later dispose cannot overwrite an already-terminal node.
+    worktreePrepared?.release(options.reason ?? "cancelled");
+    worktreePrepared = undefined;
+    resolvedParentModels.clear();
     try {
       if (options.keepRoundController !== true) abortController?.abort();
       noteExpectedAbort();
@@ -946,6 +1073,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     state = undefined;
     transcript = undefined;
     sessionModelKey = undefined;
+    activeIdleWatch?.cancel();
+    activeIdleWatch = undefined;
     // A choice for a session that never existed has no target anymore.
     pendingModel = undefined;
     gate = createReviewRoundGate();
@@ -961,6 +1090,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
   interface EnsureSessionResult {
     ok: boolean;
     created: boolean;
+    /** Bounded, sanitized startup cause when `ok` is false. */
+    error?: string;
   }
 
   /**
@@ -1012,13 +1143,12 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     void ((async (): Promise<EnsureSessionResult> => {
       const cfg = config();
       if (!modelRef) {
+        const message =
+          "no reviewer model configured — run /role set reviewer <provider/model>";
         if (!stale()) {
-          deps.log(
-            "no reviewer model configured — run /role set reviewer <provider/model>",
-            "warning",
-          );
+          deps.log(message, "warning");
         }
-        return { ok: false, created: false };
+        return { ok: false, created: false, error: sanitizeReviewErrorText(message) };
       }
       try {
         // The SDK must be loaded BEFORE building the tools: review_bash is
@@ -1028,7 +1158,13 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           deps.loadSdk ?? (() => import("@earendil-works/pi-coding-agent"))
         )();
         // Teardown/reload while the SDK was loading: no tool build, no child.
-        if (stale()) return { ok: false, created: false };
+        if (stale()) {
+          return {
+            ok: false,
+            created: false,
+            error: "reviewer startup cancelled — the runtime was disposed",
+          };
+        }
 
         const built = createReviewTools(sdk, {
           cwd: deps.cwd,
@@ -1037,6 +1173,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           shellGuard: () => ({
             limits: deps.shellGuardLimits?.() ?? (DEFAULT_SHELL_LIMITS as ShellLimits),
             state: currentShellRecovery,
+            workspaceId: deps.cwd,
             onTrip: (reason) => {
               shellGuardTrip = reason;
               // Cancel only the reviewer child. Do not await idle from inside
@@ -1083,6 +1220,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
               });
               if (!written.ok) return { ok: false, error: written.error };
               if (state) {
+                if (state.modelSource === undefined) {
+                  state.modelSource = deps.reviewerModelSource?.();
+                }
                 state.rewrittenPlan = payload.planText;
                 state.findings = payload.findings;
                 state.verdict = payload.verdict;
@@ -1129,6 +1269,28 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           );
         }
 
+        try {
+          worktreePrepared = deps.worktree?.prepare();
+        } catch (error: unknown) {
+          // Default-on: a worktree hiccup must not fail the review. The reviewer
+          // does not need the node/session file, so degrade to the legacy path.
+          const message =
+            error instanceof Error ? error.message : String(error);
+          try {
+            deps.log(
+              `Session worktree unavailable; continuing with an in-memory reviewer: ${message}`,
+              "warning",
+            );
+          } catch {
+            /* display-only */
+          }
+          try {
+            deps.appendWorktreeDiagnostic?.({ scope: "reviewer", message });
+          } catch {
+            /* display-only */
+          }
+          worktreePrepared = undefined;
+        }
         const createOptions: CreateReviewSessionOptions = {
           cwd: deps.cwd,
           agentDir: deps.agentDir,
@@ -1136,9 +1298,15 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           findModel: findParentModel,
           reviewPrompt: deps.promptText(),
           customTools: built.tools,
+          ...(worktreePrepared === undefined
+            ? {}
+            : { sessionManager: worktreePrepared.sessionManager }),
           providerRetries: cfg.providerRetries,
           // Reuse the already-resolved module instead of importing twice.
           loadSdk: async () => sdk,
+          ...(deps.nestedRunLease === undefined
+            ? {}
+            : { nestedRunLease: deps.nestedRunLease }),
         };
         // Probed lazily, at creation time: the parent context is live here.
         const parentSurface = deps.parentProviders?.();
@@ -1157,15 +1325,27 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           } catch {
             /* ignore */
           }
-          return { ok: false, created: false };
+          worktreePrepared?.release("cancelled");
+          worktreePrepared = undefined;
+          return {
+            ok: false,
+            created: false,
+            error: "reviewer startup cancelled — the runtime was disposed",
+          };
         }
 
         if (!created.ok || !created.session) {
+          const safeError = sanitizeReviewErrorText(
+            created.error ?? "unknown error",
+            1_200,
+          );
           deps.log(
-            `reviewer unavailable: ${created.error ?? "unknown error"} — the plan will be handed over unreviewed.`,
+            `reviewer unavailable: ${safeError} — the plan will be handed over unreviewed.`,
             cfg.fallbackOnError === "block" ? "error" : "warning",
           );
-          return { ok: false, created: false };
+          worktreePrepared?.release("failed");
+          worktreePrepared = undefined;
+          return { ok: false, created: false, error: safeError };
         }
 
         // One line per session, so "the reviewer has no tools" is visible
@@ -1178,6 +1358,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         }
 
         session = created.session;
+        worktreePrepared?.finalize(created.session.sessionFile);
         // Step 10: remember which model this session audits with.
         sessionModelKey = modelKey;
         // Config, not round state: report the missing cap once per live
@@ -1198,6 +1379,19 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           // while Build/Plan had already started).
           if (!roundActive) return;
           const type = readEventType(event);
+          if (type) lastChildEventType = type;
+          const idleWatch = activeIdleWatch;
+          if (idleWatch !== undefined && type) {
+            idleWatch.note(type);
+            if (type === "tool_execution_start") {
+              idleWatch.toolStarted(
+                readEventToolCallId(event),
+                readEventToolName(event),
+              );
+            } else if (type === "tool_execution_end") {
+              idleWatch.toolEnded(readEventToolCallId(event));
+            }
+          }
           // Classify BEFORE ingest/capture: a stop the runtime requested itself
           // must never reach the transcript or the provider-error slot. The
           // SDK can label that stop `error` with an abort-shaped message, so
@@ -1259,21 +1453,29 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
             // Fallback for a runtime without `agent_settled`: a retry or a
             // compaction continuation continues after agent_end, so only count
             // the event once the session is really idle — and only for the
-            // session that is still current.
+            // session that is still current. Bind the deferred check to the
+            // pass that scheduled it and to an unchanged settle baseline.
+            const scheduledAt = settleCount;
+            const scheduledGeneration = settlePassGeneration;
             setTimeout(() => {
+              if (scheduledGeneration !== settlePassGeneration) return;
+              if (settleCount !== scheduledAt) return;
               if (session === child && !child.isStreaming()) noteSettled();
             }, 0);
           }
         });
         return { ok: true, created: true };
       } catch (e: unknown) {
+        const safeError = sanitizeReviewErrorText(
+          e instanceof Error ? e.message : String(e),
+          1_200,
+        );
         if (!stale()) {
-          deps.log(
-            `failed to start: ${e instanceof Error ? e.message : String(e)}`,
-            "warning",
-          );
+          deps.log(`failed to start: ${safeError}`, "warning");
         }
-        return { ok: false, created: false };
+        worktreePrepared?.release("failed");
+        worktreePrepared = undefined;
+        return { ok: false, created: false, error: safeError };
       }
     })()).then(
       (result) => {
@@ -1284,7 +1486,11 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       },
       () => {
         if (starting === thisStart) starting = undefined;
-        settleStart({ ok: false, created: false });
+        settleStart({
+          ok: false,
+          created: false,
+          error: "reviewer startup failed",
+        });
       },
     );
     return thisStart;
@@ -1299,12 +1505,55 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
     const cfg = config();
     const hash = planHash(input.planText);
     const started = Date.now();
+    // A new round re-resolves parent models: a registration that appeared
+    // after an earlier miss must be visible on the same warm runtime.
+    resolvedParentModels.clear();
     const originalPlan = input.planText;
     // Declared outside the try: a `let` inside the try block would not be
     // visible in `finally` (block scoping), and the external listener must
     // always be detached when the round ends.
     let detachExternal: (() => void) | undefined;
     const recoveryAttempts: string[] = [];
+    // The route of the terminal attempt, kept separately so a first startup
+    // failure still initializes state with the actual model and source.
+    let terminalModelLabel =
+      deps.reviewerModel()
+        ? `${deps.reviewerModel()!.provider}/${deps.reviewerModel()!.id}`
+        : "unavailable";
+    let terminalModelSource: string | undefined = deps.reviewerModelSource?.();
+
+    const ensureRoundState = (
+      modelLabel: string,
+      modelSource?: string,
+    ): ReviewState => {
+      if (
+        !state ||
+        state.planHash !== hash ||
+        state.round !== input.round ||
+        state.phase === "done" ||
+        state.phase === "failed" ||
+        state.phase === "aborted"
+      ) {
+        state = createReviewState({
+          planHash: hash,
+          ...(input.planPath === undefined
+            ? {}
+            : { planPath: input.planPath }),
+          modelLabel,
+          round: input.round,
+          now: started,
+        });
+      }
+      state.round = input.round;
+      if (input.planPath !== undefined) state.planPath = input.planPath;
+      if (state.modelLabel === "reviewer" || state.modelLabel === "unavailable") {
+        state.modelLabel = modelLabel;
+      }
+      if (modelSource !== undefined && state.modelSource === undefined) {
+        state.modelSource = modelSource;
+      }
+      return state;
+    };
 
     const fail = (
       reason: string,
@@ -1314,16 +1563,40 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         1,
         Math.round((Date.now() - started) / 1000),
       );
-      const detail = `${reason} (after ${elapsedSeconds}s)`;
-      if (state) {
-        state.phase = "failed";
-        state.error = detail;
-        state.finishedAt = Date.now();
-        state.recoveryAttempts = [...recoveryAttempts];
-        if (lastProviderError) state.providerError = lastProviderError.message;
-      }
+      const safeReason = sanitizeReviewErrorText(reason, 1_000);
+      const displayReason = safeReason || "review failed";
+      const detail = `${displayReason} (after ${elapsedSeconds}s)`;
+      const now = Date.now();
+      const current = ensureRoundState(
+        terminalModelLabel,
+        terminalModelSource ?? deps.reviewerModelSource?.(),
+      );
+      current.phase = "failed";
+      current.error = detail;
+      current.finishedAt = now;
+      current.recoveryAttempts = [...recoveryAttempts];
+      const providerErrorText = lastProviderError
+        ? sanitizeReviewErrorText(lastProviderError.message, 1_000)
+        : undefined;
+      if (providerErrorText) current.providerError = providerErrorText;
+      const failure: ReviewFailure = {
+        kind: classifyReviewFailureKind(
+          displayReason,
+          lastProviderError !== undefined,
+        ),
+        reason: sanitizeReviewErrorText(reason, 1_000),
+        at: now,
+        elapsedMs: Math.max(0, now - started),
+        ...(lastChildEventType === ""
+          ? {}
+          : { lastEvent: lastChildEventType }),
+        ...(providerErrorText === undefined
+          ? {}
+          : { providerError: providerErrorText }),
+      };
+      current.failure = failure;
       try {
-        deps.onState?.(state);
+        deps.onState?.(current);
       } catch {
         /* ignore */
       }
@@ -1332,21 +1605,16 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         fallback: true,
         planText,
         planHash: hash,
-        ...(state
-          ? { state }
-          : {
-              state: createReviewState({
-                planHash: hash,
-                modelLabel: "unavailable",
-              }),
-            }),
+        state: current,
         reason: detail,
       };
     };
 
     try {
       roundActive = true;
-      // A round is a new logical review request: its shell budget starts fresh.
+      // A round is a new logical review request: its operation recovery
+      // history starts fresh. Capability/permission restrictions remain
+      // enforced by the role policy and inherited environment.
       currentShellRecovery = createShellGuardRecovery();
       shellGuardTrip = undefined;
       // A review with nowhere to submit can only fail: do not spend a run on it.
@@ -1364,23 +1632,17 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       // re-created `pausedReview` on every resume and parked the handoff
       // forever (2026-10-25 stall).
       if (input.signal?.aborted === true) {
-        if (!state || state.planHash !== hash) {
-          state = createReviewState({
-            planHash: hash,
-            planPath: input.planPath,
-            modelLabel: session?.modelLabel ?? "reviewer",
-            round: input.round,
-            now: started,
-          });
-        }
-        state.round = input.round;
-        state.planPath = input.planPath;
-        state.phase = "aborted";
-        state.error =
+        const abortedState = ensureRoundState(
+          deps.reviewerModel()
+            ? `${deps.reviewerModel()!.provider}/${deps.reviewerModel()!.id}`
+            : (session?.modelLabel ?? "reviewer"),
+        );
+        abortedState.phase = "aborted";
+        abortedState.error =
           "aborted before start — the host turn was already aborted";
-        state.finishedAt = Date.now();
+        abortedState.finishedAt = Date.now();
         try {
-          deps.onState?.(state);
+          deps.onState?.(abortedState);
         } catch {
           /* status updates are best-effort */
         }
@@ -1389,7 +1651,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           fallback: true,
           planText: originalPlan,
           planHash: hash,
-          state,
+          state: abortedState,
           reason: "aborted-before-start",
           abortedBeforeStart: true,
         };
@@ -1492,7 +1754,13 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           lastFailure = `provider recovery budget expired before ${attemptLabel(attempt)}`;
           break;
         }
-        recoveryAttempts.push(attemptLabel(attempt));
+        terminalModelLabel = attemptLabel(attempt);
+        terminalModelSource = attempt.source;
+        recoveryAttempts.push(
+          attempt.source
+            ? `${attemptLabel(attempt)} (${attempt.source})`
+            : attemptLabel(attempt),
+        );
         if (attemptIndex > 0) {
           deps.log(
             `reviewer recovering on ${attemptLabel(attempt)} (attempt ${attemptIndex + 1}/${attempts.length}).`,
@@ -1504,47 +1772,54 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         }
         const start = await ensureSession(attempt);
         if (!start.ok || !session) {
-          lastFailure = `reviewer session unavailable for ${attemptLabel(attempt)}`;
-          continue;
+          const cause = start.error
+            ? sanitizeReviewErrorText(start.error, 800)
+            : undefined;
+          lastFailure = cause
+            ? `reviewer startup failed on ${attemptLabel(attempt)}: ${cause}`
+            : `reviewer session unavailable for ${attemptLabel(attempt)}`;
+          if (rc.signal.aborted) break;
+          if (cause === undefined || !/startup cancelled/i.test(cause)) {
+            continue;
+          }
+          break;
         }
         // Cancellation/teardown that landed while the session was booting must
         // stop the round HERE, before any prompt, pass or state publication.
         if (rc.signal.aborted) {
           await abortChild();
-          if (!state) {
-            state = createReviewState({
-              planHash: hash,
-              planPath: input.planPath,
-              modelLabel: attemptLabel(attempt),
-              round: input.round,
-              now: started,
-            });
+          const abortedState = ensureRoundState(
+            attemptLabel(attempt),
+            attempt.source,
+          );
+          abortedState.phase = "aborted";
+          try {
+            deps.onState?.(abortedState);
+          } catch {
+            /* status updates are best-effort */
           }
-          state.phase = "aborted";
           return {
             ok: false,
             fallback: true,
-            planText: state.rewrittenPlan ?? originalPlan,
+            planText: abortedState.rewrittenPlan ?? originalPlan,
             planHash: hash,
-            state,
+            state: abortedState,
             reason: "aborted",
           };
         }
         const created = start.created;
         const child = session;
 
-        if (!state || state.planHash !== hash || state.phase === "done") {
-          state = createReviewState({
-            planHash: hash,
-            planPath: input.planPath,
-            modelLabel: child.modelLabel,
-            round: input.round,
-            now: started,
-          });
-        }
-        state.round = input.round;
-        state.planPath = input.planPath;
-        state.recoveryAttempts = [...recoveryAttempts];
+        const activeState = ensureRoundState(child.modelLabel, attempt.source);
+        delete activeState.failure;
+        delete activeState.error;
+        delete activeState.providerError;
+        // Per-attempt provenance: the label is the model that is actually
+        // auditing now (`provider/id`, the footer/status contract) and the
+        // source names the layer that supplied it, not the primary's layer.
+        activeState.modelLabel = `${attempt.provider}/${attempt.id}`;
+        if (attempt.source !== undefined) activeState.modelSource = attempt.source;
+        activeState.recoveryAttempts = [...recoveryAttempts];
         setPhase("reviewing");
 
       // ── Pass 1 ──────────────────────────────────────────────────────
@@ -1554,6 +1829,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
       const pass1Prompt = buildPass1Prompt({
         planPath: input.planPath,
         planText: originalPlan,
+        ...(input.rosterContext === undefined
+          ? {}
+          : { rosterContext: input.rosterContext }),
         reviewPrompt: deps.promptText(),
         contextBlock: renderReviewContextBlock(deps.contextEntries(), {
           // Step 7 — diet default (settings-overridable).
@@ -1561,6 +1839,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         }),
         // Step 8: inventory + recon so the reviewer verifies, not re-explores.
         manifest: deps.plannerManifest?.() ?? "",
+        memoryBrief: deps.memoryBrief?.() ?? "",
         previousFindings: input.previousFindings,
         priorRound: input.priorRound,
         round: input.round,
@@ -1626,7 +1905,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         const canFallback =
           nextExists && !rc.signal.aborted && !budgetExpired;
         if (budgetExpired) lastFailure += " — provider recovery budget expired";
-        if (canFallback && isRecoverableProviderFailure(providerMessage)) {
+        if (canFallback && isModelSwitchWorthyFailure(providerMessage)) {
           deps.log(
             `reviewer attempt failed on ${attemptLabel(attempt)} — ${truncateErrorText(providerMessage)}; trying the next model.`,
             "warning",
@@ -1645,6 +1924,16 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           Date.now() >= recoveryDeadline;
         const canFallback =
           nextExists && !rc.signal.aborted && !budgetExpired;
+        if (p1.stop === "stalled") {
+          lastFailure = `the reviewer produced no event for ${Math.round(
+            (cfg.idleTimeoutMs ?? 0) / 1000,
+          )}s on ${attemptLabel(attempt)} (last event: ${
+            p1.lastEvent || lastChildEventType || "none"
+          })`;
+          if (budgetExpired) lastFailure += " — provider recovery budget expired";
+          if (canFallback) continue;
+          return fail(lastFailure, originalPlan);
+        }
         if (p1.stop === "timeout") {
           lastFailure = `the reviewer did not finish within ${Math.round(
             (limitMs ?? 0) / 1000,
@@ -1665,7 +1954,7 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
           if (budgetExpired) lastFailure += " — provider recovery budget expired";
           if (
             canFallback &&
-            isRecoverableProviderFailure(lastProviderError.message)
+            isModelSwitchWorthyFailure(lastProviderError.message)
           ) {
             continue;
           }
@@ -1678,11 +1967,13 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         if (canFallback) continue;
         return fail(lastFailure, originalPlan);
       }
-      if (p1.stop === "timeout") {
+      if (p1.stop === "timeout" || p1.stop === "stalled") {
         // The protocol completed, the run did not: stop paying for it, but keep
         // the submission — never discard real work over a slow model.
         deps.log(
-          "pass 1 exceeded its time limit after submitting — using the submitted plan.",
+          p1.stop === "stalled"
+            ? "pass 1 stalled after submitting — using the submitted plan."
+            : "pass 1 exceeded its time limit after submitting — using the submitted plan.",
           "warning",
         );
         await abortChild();
@@ -1773,6 +2064,9 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         state.rewrittenPlan = finalPlan;
         state.finishedAt = Date.now();
         state.recoveryAttempts = [...recoveryAttempts];
+        delete state.failure;
+        delete state.error;
+        delete state.providerError;
       }
       try {
         deps.onState?.(state);
@@ -1961,8 +2255,8 @@ export function createReviewRuntime(deps: ReviewRuntimeDeps): ReviewRuntime {
         return false;
       }
     },
-    async teardown() {
-      await disposeSession();
+    async teardown(reason) {
+      await disposeSession({ reason });
     },
   };
 }

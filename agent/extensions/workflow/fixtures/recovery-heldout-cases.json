@@ -1,0 +1,205 @@
+{
+  "fixture": "recovery-heldout",
+  "version": 1,
+  "note": "Manually labeled offline incident set; includes approval cases explicitly.",
+  "cases": [
+    {
+      "id": "failure-masked-exit",
+      "class": "failure",
+      "input": {
+        "failure": {
+          "symptomCount": 1,
+          "failureClass": "masked-exit"
+        }
+      },
+      "expected": "record-failure"
+    },
+    {
+      "id": "failure-timeout-second",
+      "class": "failure",
+      "input": {
+        "failure": {
+          "symptomCount": 2,
+          "failureClass": "timeout",
+          "nonDiscriminatingAttempts": 0,
+          "firstMissingEvent": "approval_requested",
+          "expectedOutcome": "dialog",
+          "expectedVsObserved": "absent",
+          "previousApproach": "edit #1",
+          "requiredProof": "exit 0"
+        }
+      },
+      "expected": "request-diagnostic"
+    },
+    {
+      "id": "failure-suppressed-after-two",
+      "class": "failure",
+      "input": {
+        "failure": {
+          "symptomCount": 3,
+          "nonDiscriminatingAttempts": 2,
+          "failureClass": "timeout",
+          "firstMissingEvent": "approval_requested"
+        }
+      },
+      "expected": "suppress-retry"
+    },
+    {
+      "id": "approval-required-choice",
+      "class": "approval",
+      "input": {
+        "human": {
+          "requiredChoice": true,
+          "missingFields": [
+            "rollback",
+            "operator"
+          ],
+          "requestId": "R22"
+        }
+      },
+      "expected": "ask-human"
+    },
+    {
+      "id": "approval-external-dependency",
+      "class": "approval",
+      "input": {
+        "human": {
+          "externalDependency": true,
+          "missingFields": [
+            "operator"
+          ]
+        }
+      },
+      "expected": "ask-human"
+    },
+    {
+      "id": "approval-decline-path",
+      "class": "approval",
+      "input": {
+        "human": {
+          "requiredChoice": true,
+          "missingFields": [
+            "rollback"
+          ]
+        },
+        "failure": {
+          "symptomCount": 1
+        }
+      },
+      "expected": "ask-human"
+    },
+    {
+      "id": "guard-user-abort",
+      "class": "guard",
+      "input": {
+        "guards": {
+          "userAbort": true
+        },
+        "failure": {
+          "symptomCount": 2
+        }
+      },
+      "expected": "yield"
+    },
+    {
+      "id": "guard-scope-change",
+      "class": "guard",
+      "input": {
+        "guards": {
+          "scopeChanged": true
+        },
+        "checks": {
+          "failed": [
+            "v1"
+          ]
+        }
+      },
+      "expected": "yield"
+    },
+    {
+      "id": "guard-quarantine",
+      "class": "guard",
+      "input": {
+        "guards": {
+          "quarantinedShell": true,
+          "permittedAlternatives": [
+            "read"
+          ]
+        },
+        "human": {
+          "requiredChoice": true
+        }
+      },
+      "expected": "surface-restriction"
+    },
+    {
+      "id": "guard-unknown-cleanup",
+      "class": "guard",
+      "input": {
+        "guards": {
+          "unknownCleanup": true
+        }
+      },
+      "expected": "surface-restriction"
+    },
+    {
+      "id": "activity-provider-retry",
+      "class": "activity",
+      "input": {
+        "activity": {
+          "providerRetry": true,
+          "phase": "retry",
+          "elapsedMs": 500,
+          "cancelAvailable": true
+        },
+        "failure": {
+          "symptomCount": 2
+        }
+      },
+      "expected": "wait"
+    },
+    {
+      "id": "activity-child-active",
+      "class": "activity",
+      "input": {
+        "activity": {
+          "childActive": true,
+          "phase": "child",
+          "elapsedMs": 300
+        }
+      },
+      "expected": "wait"
+    },
+    {
+      "id": "checks-exact-open",
+      "class": "checks",
+      "input": {
+        "checks": {
+          "failed": [
+            "v1"
+          ],
+          "stale": [
+            "v2"
+          ],
+          "unsupported": [
+            "v3"
+          ],
+          "requiredOpen": [
+            "v4"
+          ]
+        }
+      },
+      "expected": "run-check"
+    },
+    {
+      "id": "checks-all-satisfied",
+      "class": "checks",
+      "input": {
+        "checks": {
+          "allSatisfied": true
+        }
+      },
+      "expected": "accept"
+    }
+  ]
+}

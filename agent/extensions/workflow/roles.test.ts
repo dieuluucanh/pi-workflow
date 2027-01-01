@@ -267,3 +267,14 @@ test("orchestrator: a built-in role with an explicit planner-model fallback", ()
   // the file itself is never rewritten by the loader.
   assert.deepEqual(orchestrator?.model, planner?.model);
 });
+
+test("director: built-in role with the full parent capability envelope", () => {
+  assert.ok((BUILT_IN_ROLES as readonly string[]).includes("director"));
+  const roles = seedDefaultRoles();
+  const director = roles.find((r) => r.name === "director");
+  assert.ok(director?.builtIn);
+  assert.deepEqual(
+    director?.model,
+    roles.find((r) => r.name === "planner")?.model,
+  );
+});

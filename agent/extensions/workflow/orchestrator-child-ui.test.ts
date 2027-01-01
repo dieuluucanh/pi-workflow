@@ -91,3 +91,29 @@ test("chrome writes stay no-ops", () => {
     (ui.setFooter as Function)(() => undefined);
   });
 });
+
+test("a planner bridge never forwards a custom component", async () => {
+  let customCalls = 0;
+  const bridge = createChildUiBridge(
+    {
+      async custom() {
+        customCalls += 1;
+        return "rendered";
+      },
+      async select() {
+        return "Allow";
+      },
+    },
+    { ref: "1", total: 1 },
+    { role: "planner" },
+  );
+  assert.equal(
+    await (bridge.uiContext.custom as Function)(() => ({}), {}),
+    undefined,
+  );
+  assert.equal(customCalls, 0);
+  assert.equal(
+    await (bridge.uiContext.select as Function)("Pick", ["Allow"]),
+    "Allow",
+  );
+});

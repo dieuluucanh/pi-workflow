@@ -320,3 +320,52 @@ test("legacy destination labels approve the PLAN only", () => {
   // A label that is only similar is never an approval.
   assert.deepEqual(answer("Approve plan → Build maybe"), { choice: "dismiss" });
 });
+
+
+test("the Director handoff question shows the complete ordered roster", () => {
+  const question = buildHandoffQuestion({
+    planPath: "/p/roadmap.md",
+    reason: "reviewed",
+    directorRoadmap: true,
+    roster: {
+      count: 2,
+      rosterSha256: "a".repeat(64),
+      bodyHash: "deadbeef",
+      milestones: [
+        { text: "Storage" },
+        { text: "API", notes: "public surface" },
+      ],
+    },
+  });
+  assert.match(question.context ?? "", /1\. Storage/);
+  assert.match(question.context ?? "", /2\. API — public surface/);
+  assert.match(question.context ?? "", /Approving approves BOTH/);
+  // Without a roster the context is unchanged (no empty section).
+  const plain = buildHandoffQuestion({
+    planPath: "/p/roadmap.md",
+    reason: "reviewed",
+  });
+  assert.doesNotMatch(plain.context ?? "", /Roster:/);
+});
+
+test("the Director handoff question shows the bounded session scope", () => {
+  const question = buildHandoffQuestion({
+    planPath: "/p/roadmap.md",
+    reason: "reviewed",
+    directorRoadmap: true,
+    directorScope: [
+      "• Environment: isolated agent dir /a [host-fact]",
+      "• Research egress: not granted [not-granted]",
+    ],
+  });
+  assert.match(question.context ?? "", /Session scope this approval covers:/);
+  assert.match(question.context ?? "", /isolated agent dir \/a/);
+  assert.match(question.context ?? "", /Research egress: not granted/);
+  // An ordinary plan shows no Director scope section.
+  const ordinary = buildHandoffQuestion({
+    planPath: "/p/plan.md",
+    reason: "reviewed",
+    directorScope: ["• Environment: x"],
+  });
+  assert.doesNotMatch(ordinary.context ?? "", /Session scope/);
+});

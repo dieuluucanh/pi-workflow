@@ -2,6 +2,553 @@
 
 All notable changes to this package are documented in this file.
 
+## [0.22.0] - 2027-01-01
+
+Published **2027-01-01**: **0.22.0**, the first npm release after **0.21.0**.
+The `Unreleased` sections below are development milestones included in this
+release, not separately published versions. They cover Director mode and
+session worktrees, execution recovery, Shell Guarantee V2, provider health,
+and Direct Build/Orchestrator reliability.
+
+- Workflow execution/recovery: typed execution observations, side-effect-free task projection, bounded versioned recovery state, pure incident/decision policy with observe comparisons, structured host-owned decision runtime wired into Direct Build pause/replies, targeted deduplicated recovery context, Orchestrator child→parent recovery bridge (warm repair/fresh retry matrix), explicit-coverage evidence scanner and matched execution performance adapters. Default `advise` mode; see `EXECUTION-RECOVERY.md` and `EXECUTION-RECOVERY-REPORT.md`.
+
+- **Direct Build output-limit recovery.** Fresh zero-tool responses that hit a known output cap can receive one bounded, small-edit recovery per active row and approved scope. Reliable usage, context headroom, ownership, queued-input, verification, and host-outcome guards remain authoritative; truncated calls and uncertain marker writes never trigger a retry. A durable branch-local latch survives reloads without auto-starting, rewind/fork tombstones block stale replay, and length recovery has separate diagnostics and shell-recovery accounting. Pause notices and explicit resume guidance explain the cutoff and remaining work. Set `workflow.lengthRecovery.automatic` to `false` to retain diagnostics and manual guidance while disabling only the automatic path.
+
+### Fixed
+
+- **PLannotator handoff detection and approval recovery now use the real Pi SDK contract (2026-12-24).** Enabled packages are read from global and trusted project settings, and a bounded `plan-mode`/`status` handshake detects a loaded host without relying on `ctx.settings` or `events.listenerCount`. Detection is single-flight and load-order safe. Browser approval and reload recovery keep the pending plan path, verify supplied or `savedPath` snapshots (including PLannotator's feedback suffix), preserve response diagnostics, and fail closed when the reviewed snapshot cannot be verified.
+- **Profile switches now apply live and the profile-editor tab strip pages horizontally (2026-12-24).** A Director authoring selection snapshot is authoritative only for a Director tree root or a managed child with an inherited selection; leaving Director mode without a bound Director run clears it and restore ignores legacy stale snapshots, so `/profile use` in Plan/Build/Orchestrator resolves the newly active profile instead of a stale launch snapshot (and a later profile activation supersedes a manual `/model` pick). The profile editor and `/role` picker now window the tab row to the terminal width with `‹`/`›` markers and always keep the active chip visible, so the far-right `Save & activate`, `Save only` and `Submit` tabs are reachable at narrow widths.
+- **Director profile/role/model changes propagate through the live session tree (2026-12-24).** A root-owned bounded selection snapshot (profile including explicit none, effective provider/model/thinking per role, optional routing/thinking override, monotonic revision) now drives launch, preview, live change and recovery. Profile activation/edits/rename/delete/retarget, `/role set`/`/role use X`/auto, explicit `/model`/cycle and explicit thinking changes reconcile every live owner through owner-mediated lease selection: the waiting/running Orchestrator switches in place and pushes its selection to the nested Builder; the Planner switches its own session and its Reviewer. Same sessions/attempts/approvals/pause state are retained; the in-flight request finishes and the next eligible request (including after pause/resume) uses the latest revision, with rapid A→B→C serialized so stale completions cannot win. Fresh Planner/Orchestrator launches resolve their own role plans, Builder lineage carries the inherited profile/selection entry, recovery compares quota refusal against the failing role's effective route, and older v1 lineages remain readable. Refusals report the affected session and retained route, keep the desired selection for reconciliation, and write per-owner `workflow-model-switch` entries with outcome/revision/previous/requested/applied details under one consolidated root notice.
+- **A sealed incomplete Orchestrator run is delivered recovery, not a 20-minute wait (2026-12-23).** Shared `classifyOrchestratorRun` classifies accepted/disposed rows as closed and only open/reported/held rows as outstanding across the engine, nested port and settlement; the false-wait branch waits only on real outstanding work. A closed failure is validated by `validateNativeFailureProof` (exact joined run, independently observed roster, `allAccepted=false`), persisted without an acceptance receipt, and handed off with structured disposed detail (`kind`, `basis`, `reason`, remaining checks, revision, attempt). Delivered failures mark the controller failed, release custody through the scoped drain, and deliver one actionable decision on both engines; Supervisor `attempt_reset`/`milestone_closed` consume the exact pending decision and its hold atomically, while legacy retry wakes the next action. Predecessor reconciliation uses one selected-branch reader for `run_end`, verified `failed` reports and Planner handoffs before reset/turn replacement; custody CAS now compares the complete attempt/turn/session/node binding and session selectors prefer the newest attempt. Retries carry a bounded, untrusted recovery brief into the fresh child (prior run/roster/dispositions/checks/candidate/budget) and recovery-row lineage keeps the source run identity.
+- **A correct wait is never turned into a pause, and a parent is never terminal while its subtree works.** Continuity exhaustion now re-evaluates liveness before pausing: if the child is executing, owns forward motion, or already produced a terminal report, the obsolete decision is dropped and the settlement observer continues. An Orchestrator's `failed` report is not terminal while its own roster has open rows or a live Build child, and an Orchestrator node is no longer released as `failed` on a recoverable `interrupted` run or while nested work is live; it keeps its live/reported status and can still complete.
+- **Settlement races and provider errors no longer lose a productive child.** The retained-turn observer is fenced to its admitted attempt/turn, so a warm resume's successor turn is never settled (or paused) by the predecessor's check. A child turn that ended in a provider error is classified with the shared failure vocabulary instead of `tracking_lost`/`no_report`, and stall recovery counts accepted nested rows even when the child never wrote a terminal report.
+- **A productive Orchestrator is no longer mistaken for a lost child.** The nested-run projection now counts the Orchestrator's own live turn, a continuity decision parked for that turn, and a report-ready retained child as owned work (an owner-pause park is still suspension, not progress). A negative sample is reconciled over a bounded window with a persisted start before it becomes `tracking_lost`, and a failure pause never paints the root `paused` while a descendant is executing. A saved predecessor's terminal report is cross-checked against its own run roster and consumed before any retry/re-admission; successor admissions clear the predecessor's native run id, node id, receipt and waiting window instead of reusing them.
+- Director pause/resume no longer refuses a run with accepted nested Orchestrator rows: `pendingWake` now reflects a real active continuity decision (never a long-lived coordinator object), `owesReceipt` counts only reported unaccepted rows, and parked/suspended continuity decisions are hidden from `pending()` until re-armed once without repeating the initial send. The retained Orchestrator's own lease-published control is included in recursive pause/resume; a `pausePending` Builder keeps the scope `pausing`, a refused owner resume returns `owner_resume_refused` and preserves the hold, and a waiting Orchestrator is restored with its exact attempt/turn binding and settlement observer instead of a fabricated continuation prompt. Accepted-only idle Orchestrator runs now settle truthfully as `tracking_lost` rather than waiting forever.
+- Shell Guarantee V2: replaced the request-wide two-strike shell quarantine latch with structured per-invocation execution facts (outcome, cleanup, partial effects, truthful unknown states, idempotent finalization) and operation-scoped bounded timeout recovery (two justified escalation suggestions up to the effective maximum; independent commands remain available; exhausted unchanged operations are refused locally; observed relevant input repairs may reopen within cycle controls). Unknown/unconfirmed cleanup now creates a workspace-scoped restriction for conflicting mutating operations while independent read-only diagnostics continue. Persistence uses workspace-scoped `shellGuardState` v2 with separate restriction provenance, conservative legacy migration and reset that retains hazards/authorization/inherited restrictions. Reviewer/Explorer share the same primitives and inherited limits/restrictions; status reports limits, exhausted operations, cleanup and restriction provenance separately. Direct Build timeout/missing/refusal never yields a passing receipt and possible mutation conservatively invalidates affected prior evidence.
+- Phase 1 autonomy/performance corrections: verification command matching is quote-aware and shell-family-specific, rejects arbitrary env overrides/ambiguous duplicate obligations, accepts only verified disposable wrappers, and treats unsupported manual checks or unreadable/changed approved plans as blocked. Evidence revisions use content/fingerprints (no sequence inflation), identical writes and re-closed rows do not renew progress, and unsupported verification prose is surfaced. Temporary variable/cleanup lines under a verification block are setup, not gates; the documented sole pre-existing `verify-packages` prose false positive is accepted only when it is the only reported error.
+- Child continuation now returns its instruction as an `entries` `custom_message` draft (top-level `message` is ignored by SDK 1.5.0), uses shared observed progress instead of a one-continuation cap, and keeps per-obligation recovery scoped to relevant evidence and fresh parent-admitted attempt identity.
+- Orchestrator child packets render canonical command argv/expected exit/path/coverage requirements, warm reuse rejects missing/changed packet proof and requires bound plan identity, and generated mission replacement preserves pending human BTW notes. Workflow snapshot identity includes workflow payloads and unknown branches always append. Performance recordings use true start/end timestamps, UTF-8 byte counts, unioned overlapping child intervals, and scoped per-execution export names.
+
+- Direct Build verification evidence is recognized through the safe wrapper shapes (`cd <same workspace> &&`, env/`env -u`/`mktemp` prefixes), with the real structured exit status and a normalized output digest; a non-zero exit records a **failed** receipt, masked pipelines/chains are blocked, plan-declared disposable environments are enforced, shell-mediated workspace mutations stale receipts, and there is no blanket documentation exemption.
+- Direct Build recovery is now obligation-aware instead of a fixed verification-only passed-set streak: genuine implementation/diagnostic progress stays eligible, repeated states/cycles/equivalent outcomes/unchanged diagnostics are not progress, losing/regaining the same pass does not renew recovery, and the run stops with `verification-stalled` when every open check's bounded recovery is exhausted. No global turn/time cap and no per-path content-state cap.
+- Direct Build authorization is bound to the prompt, plan identity, TODO owner, session and generation and consumed exactly once; a same-run list publication arms while a proposal request never does, conflicting/ambiguous plan bindings are rejected, the named plan path is recorded for later resumes, the bound plan is immutable during Build, and waivers come only from the approved plan text. Implementation completion is reported separately from verified completion.
+
+- `workflow.commitPolicy: allow` no longer deadlocks after a plan settles: the commit gate treats only a plan with open (pending/in-progress) steps as owning commit timing, so a fully completed/cancelled list restores the model's ability to commit, and an armed `/commit` authorization is not consumed when no plan is active.
+- The per-step auto-commit checks the real repository (`git status` at the repo root) instead of the shadow checkpoint repo, whose HEAD is refreshed every turn and made pre-existing uncommitted work look clean; `git add -A`/`git commit` run at the same repo root the status was read from.
+- The `allow` refusal distinguishes the Orchestrator parent (accepted rows are committed by the parent) from Build, and no longer tells the model to mark an already-completed step done.
+
+### M19 execution integrity and release repairs (2026-12-29)
+
+- **Bound Director execution is contained.** A bound run keeps bounded read-only inspection, questions and registered Director controls; model-driven shell, file writes, Explorer and unmanaged third-party tools are denied, and `/commit` is unavailable while the run is bound. Authoring retains Plan's authority.
+- **Planner acceptance manifests are Planner-only.** Exact reviewed plan bytes, roster text, checks and dependencies are validated before Builder launch and row acceptance; the compatibility baseline now records the additive tool without leaking it into Build.
+- **Atomic TODO updates preserve initial work.** Malformed, duplicate, conflicting and unknown-ref updates refuse without changing the list. Empty-list positional refs still create the initial rows, while a validated empty array remains an explicit clear. Director nested-review integration and SDK regression suites are included in the release test inventory.
+
+### Supervisor hardening (2026-12-13)
+
+- **Exact native proof.** A `run_end` now carries the host-generated native
+  roster (`nativeProof`), and the parent cross-checks it against the roster it
+  sampled through the nested-run port. The comparison is persisted on the row
+  as `nativeReceipt`; acceptance re-validates it after reload. A self-attested
+  subset, a foreign run id, a duplicate ref or a skipped row is refused. Legacy
+  reports without a receipt stay readable history and cannot be accepted.
+- **Terminal is not delivered.** Closing the last milestone as `skipped` now
+  yields `incomplete`, not `complete`; the root status projection reports
+  terminal runs instead of painting them `running`.
+- **Custody is a precondition.** Accept, skip and abort no longer close or
+  advance the run when the descendant drain is unconfirmed; they keep the
+  fence and say so. The custody release map is keyed by the exact owner
+  (ref/attempt/turn/child), so a successor can never join or delete an older
+  release, and node release is compare-and-delete.
+- **One wake fence.** The initial Director wake and every bounded nudge share
+  one epoch/pause/stop/attempt/turn fence, with the durable row as the fallback
+  when the live child is gone. Throwing sends are bounded failures, and
+  delivery exhaustion is a durable paused decision, not a toast.
+- **One restore decoder.** `session_start` and `session_tree` now share the
+  same Director branch decode, worktree release and interruption rules.
+- **Supervisor core.** `director-supervisor.ts` is the pure, versioned owner
+  of one active operation, one pending decision and one hold, plus the single
+  acceptance and custody-release gates used by the runtime.
+
+### Reload-safe Director recovery (2026-12-13)
+
+- **A persisted failed review is no longer a deadlock.** After a reload, a
+  `plan_ready` row with a failed verdict had no legal verb: `delegate-review`
+  and `feedback` needed the memory-only Planner, `retry`/`resume` refused with
+  `review_retry_requires_review`, `dispatch` pointed at `approve`, and `approve`
+  refuses a failed verdict. `director_resume` now re-admits the Planner on the
+  same plan identity (path, whole hash, body hash) through the shared
+  `admitPlannerTurn`, preserving the failed verdict as history in
+  `previousPlan`.
+- **One admission table.** `directorRecoveryAdmission`
+  (`director-recovery-admission.ts`) is the single authority for every
+  recovery verb; the tool runtime, slash verbs and situation brief consume it,
+  and every refusal names a code and the legal alternative.
+- **Session identity survives reload.** The newest attempt is authoritative
+  even when it recorded only `nodeId`; its session is resolved from the durable
+  worktree store at read time, never from an older attempt.
+- **Re-review budget is hard and monotonic.** Rounds spend the existing
+  `reviewMode.maxRevisions`, are charged only after the child turn is admitted,
+  and are not refreshed by a plan-body change while the verdict is failed.
+- **Status shows the budgets.** `/director status` prints the re-review count
+  against the cap, the active reviewer route/model and the row round cap; no
+  new policy block was added.
+
+### Director situation channel and failure recovery (2026-12-12)
+
+- **One situation brief per stuck row.** `director-recovery.ts` projects the
+expected cause, identity, remaining budget, legal actions and next expected
+report from the row's own records plus the published nested-node failure, and
+`renderSituationBrief` is shared by status, footer and the Director wake.
+- **A typed failure now wakes the Director.** The settle path records the stop
+as "no automatic repetition" and wakes the model with the brief (a paused run
+delivers the recorded decision; the send closure still checks the epoch,
+attempt and turn) instead of returning silently.
+- **The auto-stop is a repetition fence, not an authorization fence.** The
+model may use the recovery verbs the brief lists; quota remains operator-only
+for the profile switch, and the brief names the model and blocking session.
+- **New `director_resume` tool.** It continues the recorded child session on
+the active profile model, is bounded to one resume per attempt, and never
+inherits the host reopen/readmit path.
+- **Feedback is bounded** by `reviewMode.maxRevisions`.
+- **Worktree nodes persist a bounded failure** at terminal release, and the
+nested topology publishes it to ancestors that cannot run their own model.
+
+### Director failure pause and session resume (2026-12-11)
+
+- **A resumable child failure is now a durable pause.** Quota/auth/model,
+  stale-host-bundle and no-report failures keep the warm child and its custody,
+  record a pause with the exact attempt/session identity, and set the run phase
+  `paused` instead of failing and disposing it. `/director resume` is the
+  operator verb; transient failures still use the bounded provider retry budget.
+- **`/director resume [session-id|node-id]` recovers failed work.** With no id it
+  resumes the latest failed session for the first open milestone; with an id it
+  targets that recorded attempt/node. A retained child is continued in place
+  after its model is reconciled with the active profile; a cold row is re-admitted
+  on its reviewed plan with the same provenance checks as retry. Nested ids route
+  to their owning child.
+- **Attempts persist their session identity.** `DirectorAttempt` records
+  session id/node id/session file/model/failure kind, and `DirectorMilestone`
+  records the recovery pause and last failure, so a later resume can address the
+  exact child.
+- **The Director child follows the active profile.** `/profile use` switches a
+  retained paused child (a mid-turn child defers the switch to resume).
+- **Stale host bundle is named, not retried.** A
+  `Cannot find module .../pi-coding-agent/dist/bundle/chunks/...` error pauses the
+  run once and tells the operator to restart Pi; `/director resume` continues
+  after the restart.
+- **`/director retry` text is corrected.** It stays reset-only but now names
+  `/director resume` and says `director_approve`/`director_dispatch` are tools.
+- **New `workflow.director.providerRetries`** (0–2, default 1) for the Director
+  child's SDK same-model retries.
+
+### Director tree pause scoping and root Esc pause (2026-12-11)
+
+- **A child pause is a subtree pause, not the Director-wide pause.** The
+  overlay's `p` on the direct child acquires a `subtree` scope anchored at that
+  child and never writes the run phase, so the root store row stays `running`.
+  The root row's `p`/`r` (Director root session only) and
+  `/director pause|resume` keep the `global` scope.
+- **Resume restores exactly what the released scope suspended.** Scopes record
+  the real owner-control results (`suspendedKeys`/`blockingKeys`); an
+  independently paused child is not resumed, a still-`pausing` scope refuses
+  resume and names its blockers, and `reconcileTreeScope` settles it once the
+  owners acknowledge. `/director resume <node-id>` now targets that anchor
+  instead of using the text as a prompt note, and a nested-scope resume no
+  longer runs the direct child's phase/settlement guards.
+- **A paused Build no longer blocks its Orchestrator's resume.**
+  `DirectorNestedRunState` publishes `childPhase`/`activeWork`/`owesReceipt`, so
+  only genuinely executing nested work, a registered wake or an owed receipt
+  refuses; the retained paused child is what resume continues.
+- **ESC pause in the Director root composer.** The composer border advertises
+  `ESC to pause` while a Director child is active; ESC requests the
+  Director-wide pause, repeats are swallowed while held, and the Orchestrator
+  ESC route is unchanged. New pure `director-activity.ts`.
+- **Tests/docs:** tree-control, overlay, activity, run-status and nested-port
+  tests; README, `docs/director.md`, `docs/session-worktree.md` and the package
+  `files`/test inventory.
+
+### Director review routing: roadmap review and child delegation (2026-12-11)
+
+- **`/director review` is roadmap-only and writable.** It reviews
+  `run.roadmapPath` (or the authoring roadmap) through the normal writable
+  review flow; the Reviewer Revisions are appended to the roadmap and the
+  Director may edit the roadmap body. It never reviews a child plan. Any
+  completed bound-run roadmap review appends the revision heading and changes
+  `planHash`, so dispatch/approve return the existing `roadmap_changed` blocker
+  and require a fresh session; the approved `roadmapHash`/`roadmapArtifact` are
+  never rewritten.
+- **Child-plan review is delegated.** New `director_delegate_review` /
+  `/director delegate-review <milestone-ref>`: the retained Planner child runs
+  its own `/review` via the `director_feedback` transition and
+  `launchDirectorChildTurn`, so the child's Reviewer appends revisions to the
+  child plan and the next `plan_ready` report is recorded on that row. The
+  child's automatic `agent_end` handoff is unchanged.
+- **Wrong child exact-artifact path removed.** The no-write `writePlan` scope,
+  `directorReviewScope`/`directorReviewOperation`, the two `/review resume`
+  interceptions and the child admission/record helpers are gone.
+- **Tests/docs:** command/tool schema, review-owner-control and director-review
+  routing tests; README, `docs/director.md` and the routing verification note.
+
+### Review idle clock, profile-aware recovery, Director liveness (2026-12-11)
+
+- **Idle clock is event-driven.** `workflow.reviewMode.idleTimeoutMs` now renews
+  on every reviewer event and is suppressed while a `review_bash` tool is in
+  flight, instead of acting as a hard per-pass wall clock. `0` still disables it.
+  The stalled failure names the last event (`reviewFailure.lastEvent`).
+- **Profile-aware recovery.** The reviewer fallback chain now uses the effective
+  (profile-overlaid) reviewer/planner roles instead of the base `roles.json`
+  models; each attempt carries its source (`profile:<name>`, `role:*`, `parent`,
+  `explicit`). A quota/billing limit is not retried on the same model but
+  advances to the next model, so a dead fallback no longer ends the chain.
+- **Director liveness gate.** A retained settled child (`plan_ready`, `run_end`,
+  `question_pending`, `paused`) no longer counts as live; only
+  `starting`/`running` block `/director review`, `/director retry` and
+  `director_dispatch`.
+- **Tests/docs:** new `review-idle-watch` and `review-fallback` suites, quota
+  classifier/chain tests, a `directorChildIsLive` test; README/CHANGELOG updated.
+  The deferred Director live model/profile switch is a separate plan, not
+  shipped here.
+
+### Director stall recovery: activity bounds, not attempt deadlines (2026-12-10)
+
+- **No wall-clock attempt deadline.** `workflow.director.plannerTimeoutMs` and
+  `orchestratorTimeoutMs` are inert in existing files; `workflow.director.stallTimeoutMs`
+  (default 20 minutes, 60000–7200000) is a silence window, renewed by every
+  child event and raised to the session's shell cap plus 60 s. A paused child
+  does not accumulate stall time. `director-child-controller` no longer exposes
+  phase deadlines or `timeoutAt()`; a restored legacy `timeout` phase is still
+  readable/retryable.
+- **Shared inactivity watchdog.** New `stall-watch.ts` is used by Director turns
+  (`child-turn.ts`) and the Orchestrator's Build controller. A silent turn is
+  aborted exactly once and settles `stalled`; `OrchestratorFailureKind` gains
+  `stalled`, `isHostFailureKind` classifies it as host/infrastructure, and the
+  report label is "child stalled with no activity". The old 45-minute
+  `workflow.orchestrator.childTimeoutMs` total-turn kill is inert;
+  `workflow.orchestrator.stallTimeoutMs` replaces it. The 75 % nudge is kept as
+  a one-shot warning inside the silence window, not a deadline.
+- **Progress-gated recovery.** On a stall the row fails, custody is drained, and
+  one automatic retry is authorized only when the attempt left accepted nested
+  work and the row is still the first unresolved row. Any refusal, no progress,
+  a second stall or an unverified release stops and delivers exactly one wake
+  naming `/director retry`; nothing is accepted automatically. Recovery starts a
+  fresh Orchestrator on the same reviewed plan and instructs it to verify
+  existing work first.
+- **Resume drain.** `resume`, `answer` and `feedback` consume a settlement that
+  is already current for the paused attempt/turn before minting a new token, and
+  a resume refuses while the Orchestrator is genuinely waiting on nested Build
+  work. This fixes the incident's `.2` report being discarded as
+  `stale_attempt` after a resume stamped `.3`.
+- **Honest blocked state.** `failMilestone` clears `waitingFor`/`openQuestion`.
+  A durable `failed`/`interrupted` row with no live child is projected as
+  `blocked` (footer, `director_status`, `/director status`, no-store worktree
+  summary) with the exact verb, derived at read time with no new stored field;
+  the incident's restored `phase: "running"` record reads honestly after reload.
+- **Provider visibility.** `provider-idle.ts` reads (never writes)
+  `httpIdleTimeoutMs`/`retry.provider.timeoutMs`; `director_start` warns once and
+  `director_status` names it when the bound is disabled or wider than the stall
+  window. The installed SDK exposes no per-call timeout; the watchdog is the
+  backstop.
+- **Tests/docs:** `stall-watch`, `director-stall`, `director-recovery` and
+  `provider-idle` unit suites; `child-turn`/observer stall cases; the incident
+  shape is pinned by a restored-run footer test. README, `docs/director.md`,
+  `docs/session-worktree.md` and the new verification record are updated. Live
+  terminal/provider checks are NOT RUN.
+
+### Director worktree overlay and compact-view corrections (2026-12-10)
+
+- **Pinned compact view:** the root, this instance's current direct child, the
+  non-root view row when the runtime tree is empty, and only live nested rows
+  (`starting`, `running`, `pausing`, `paused`, `settling`) are kept. Terminal,
+  reported and stale store-only nested rows are excluded; the live-phase list
+  is one shared `COMPACT_LIVE_PHASES` definition.
+- **Identity and controls:** runtime nodes are matched by key, session id and
+  node id; Reviewer handles publish the prepared worktree identity from the
+  Planner instance. Nested rows support pause, abort and steer through their
+  owner-published controls; a Reviewer resume is typed and non-blocking, and a
+  gate settles exactly once. The overlay pause scope is a real leaf scope.
+- **Overlay rendering:** the hint is left-aligned and wrapped, the selected row
+  is yellow, and `e` opens a bounded detail pane instead of collapsing the
+  list. The legacy `worktreeOverlayAction` key table is removed.
+- **Tests/docs:** compact root/child-instance, ownership/dedupe, hold identity,
+  action-target, rendering and port tests were added; `/worktree help`,
+  README, `docs/session-worktree.md` and `docs/director.md` now describe the
+  shipped keys and the truthful `/worktree status` surface. Live
+  terminal/provider checks are NOT RUN.
+
+### Director interaction caps removed (2026-12-10)
+
+- **Behavior:** Director no longer enforces per-milestone ceilings on Planner or
+  Orchestrator launches, Planner question batches, warm Planner feedback rounds,
+  or exact-artifact audits. `workflow.director.maxPlannerAttempts`,
+  `maxOrchestratorAttempts`, `maxQuestionsPerMilestone`,
+  `maxPlanFeedbackRounds`, `maxReviewAttempts` and `maxReviewRetries` are
+  removed; the keys are inert in existing settings files (no diagnostic, no
+  write). `maxMilestones`, the planner/orchestrator timeouts and the nested
+  Review/Orchestrator budgets are unchanged. Successful interactions can repeat
+  without a lifetime limit; counters remain observations.
+- **Stop on failure:** a typed launch/settlement failure or a feedback round
+  returning the same unresolved plan stops automatic repetition for the current
+  run/milestone/attempt/turn or artifact. No wake or new audit is scheduled; the
+  model retry/review and equivalent launch/feedback paths are refused until the
+  operator runs `/director retry` or `/director review`. The retry resets the row
+  once but does not launch, approve or accept. The stop is memory-only; a reload
+  keeps the durable failed/interrupted status or verdict without reattaching a
+  child.
+- **Recovery:** `director_dispatch` no longer resets a failed/interrupted row
+  implicitly; it refuses with `retry_required`. `director_retry` and
+  `/director retry` share the validated path (custody, terminal phase, ordered
+  row, exact plan/review, roadmap and HEAD/index) for both origins.
+- **Provisional reservations:** a confirmed pre-prompt non-start restores the
+  row status without refunding the attempt id or deleting history, so ids and
+  the bounded 32-entry history window cannot be recycled.
+- **Review:** root re-audits record one terminal counter and no longer cap it. A
+  model-origin audit is admitted only while the row has no terminal
+  failed/rejected verdict for the same artifact; the operator's `/director
+  review` may retry the exact bytes. A Director-owned `/review resume` continues
+  the retained operation only.
+- **Tests:** Director state-machine and controller suites updated for admission
+  without caps; integration coverage for an old-2/2 row (host retry, one new
+  Orchestrator on approve), custody-before-provenance refusal, missing
+  provenance/skip UNDONE, changed-plan and baseline-drift refusals, and the
+  memory-only stop. `orchestrator-attempt-cap-integration` and
+  `review-negotiation` run unchanged. Live terminal/provider checks are NOT RUN.
+
+### Director nested custody across loader evaluations (2026-12-10)
+
+- **Fix (critical):** the Director's nested-run reader and child cleanup no
+  longer live in module-local maps. They live on the lease already stamped on
+  the child's live SDK session manager (versioned `Symbol.for` key), so the same
+  Workflow file evaluated twice — the installed loader's junction vs real path —
+  still attaches, reads, claims and revokes one registration. `stampNestedRunLease`
+  now refuses a manager that cannot carry the slot instead of silently producing
+  an unobservable child.
+- **Fix (wait):** a persisted `waitingFor` string is never liveness. A missing,
+  revoked or mismatched nested projection is a typed `tracking_lost` failure
+  with custody fenced, not `no_report`. Every admission consumes the decision
+  and replaces the previous observer; observer callbacks and queued wake sends
+  are re-fenced by attempt/turn so a warm answer/resume cannot be woken by a
+  stale watcher. The unused `terminal`/`activeChildren` port fields are removed.
+- **Fix (custody):** a missing cleanup claim for a nested owner is not a
+  successful release; a failed/throwing drain is retained and re-observed
+  (single-flight); Workflow-owned subprocesses are awaited via `close`/`exit`
+  with a bound. `clearDirectorCustodyBlocker` is identity-scoped, the
+  evidence-free abort clear is removed, and post-await handle clears check the
+  captured identity. `custodyBlocker` gains a non-blocking `released` phase with
+  operator provenance; `/director abort|skip` can bind and confirm an orphaned
+  (no-record or stale-`releasing`) scope after the operator verifies shutdown.
+- **Fix (recovery):** `director_retry` and `/director retry` share one validated
+  exact-plan path for `failed`/`interrupted` rows with a prior Orchestrator
+  admission; `director_dispatch` no longer silently restarts them as a Planner.
+  `director_approve` compares preserved `reviewedPlanArtifact`/`repoBaselines`
+  for a same-plan re-admission and refuses `legacy_provenance_missing`/drift;
+  a new plan in the same run keeps first-admission capture.
+- **Test:** real installed-loader junction/real-path regression, lease-carried
+  port tests, waiting-state no-wake assertion, and exact-plan recovery fixtures.
+  A Director continuity clock/scheduler seam (`WorkflowExtensionDeps`) keeps the
+  30 s nudge deterministically testable.
+
+### Review recovery, exact re-review and shell deadlines (2026-12-10)
+
+- **Fix (review outcomes):** a review that cannot produce a verdict is typed
+  `failed` with a bounded `ReviewFailure` (provider/timeout/stalled/bootstrap/
+  aborted/unknown) and the actual model/source; it is no longer recorded as a
+  content `rejected`. The report and the single row `review` record carry the
+  failure, model and bounded findings. `DirectorRun.reviewRequired` is the one
+  run entitlement for the Planner dispatch, the parent fallback and approval.
+- **Fix (progress bound):** `ReviewModeConfig.idleTimeoutMs` (default 180 s)
+  arms a per-pass no-event watchdog; a silent provider fails as `stalled` with
+  the last event/model/elapsed. Infrastructure failures no longer consume the
+  content-revision budget.
+- **Feat:** `director_review` / `/director review` re-audits the exact bound
+  `.pi/plans/` bytes in a no-write reviewer scope. It uses separate
+  `maxReviewAttempts`/`maxReviewRetries` budgets and records exactly one
+  counter after the round; a stale fence, custody blocker, live child, byte
+  change or pre-abort records nothing. `planDelivered`/`director_feedback`
+  clear stale exact-artifact bindings.
+- **Fix (transitions):** `director_approve` returns verdict-shaped refusals
+  (`review_failed`/`review_rejected`/`review_missing`) and never charges a
+  review to the Orchestrator attempt budget. `director_retry` preflights the
+  role cap before mutating, refuses a failed review with
+  `review_retry_requires_review`, and keeps a rejected artifact as
+  `previousPlan`. `/director resume` without a paused child is non-destructive.
+- **Fix (diagnostics):** `director_status` and the plan_ready wake name the
+  verdict, failure, review attempts/retries, artifact identity, reviewer
+  model/source and the bounded findings preview.
+- **Fix (reviewer provenance):** the band/status name the effective reviewer
+  source (`profile:`, `role:`, `fallback:`), a profile shadow is announced
+  once, and Director children inherit the parent profile when they have no
+  explicit choice.
+- **Removed — persistent shell quarantine:** no shell state is persisted,
+  adopted on reload or inherited by children. Every shell call still gets a
+  finite deadline; a request-scoped, in-memory budget pauses shell only after
+  3 native timeouts and resets on a new user prompt or `/shell-guard reset`.
+  The row-level Orchestrator `shellQuarantine` contract is unchanged.
+
+### Director nested custody and session-worktree ownership (2026-12-09)
+
+- **Fix (critical):** a retracted Orchestrator turn was failed from the ROOT
+  instance's `orchestratorRun` closure while the retained child owned an
+  unrelated run. Nested waits now read a leased, read-only port attached by the
+  retained child on its own `session_start` (native run id/phase/pending work),
+  and a turn that owns a live Build child is a recorded wait, not `no_report`.
+- **Fix:** terminal periods are child-derived and typed. Settlement uses the
+  child's own native state; a retracted deadline is a terminal timeout routed
+  through the same lifecycle, and diagnostics are captured before teardown.
+- **Fix:** ONE scoped `releaseDirectorCustody` is the only terminal release.
+  It aborts and awaits the coordinator's settle, claims the child's registered
+  drain (which stops the nested Build child first), then disposes leaf→parent.
+  A durable `custodyBlocker` (`releasing`/`unconfirmed`) fences dispatch, root
+  mutation/Git preflight and acceptance until verified, and is cleared only by a
+  verified drain or the operator's confirmed `/director abort`.
+- **Fix:** the teardown registry preserves live entries (capacity is reported,
+  never evicted) and supports awaitable drain plus live-lifetime hooks.
+- **Fix:** warm turns are transactional: the consumed token is captured before
+  minting, refused admissions roll back BOTH the row and the controller phase,
+  and an idle steer is never mistaken for a warm prompt.
+- **Fix:** a run closed with UNDONE work is terminal `incomplete` (no in-place
+  retry; `director_run_incomplete`), old proofs without remaining budget return
+  `proof_required_attempt_cap`, and wakes key on the admitted decision identity
+  (never `updatedAt`).
+- **Fix:** admission binds exact artifacts (canonical containment before read,
+  SHA-256 whole-file/body digests) and freezes the admitted repo baseline
+  (HEAD + logical index fingerprint); acceptance refuses drift without touching
+  Git. Receipts dedupe per bound native run and machine coverage is truthful.
+- **Fix:** the session-worktree root is written only by the root owner, is not
+  forced `running` outside Director, and the disabled gate covers the bare
+  overlay; the overlay abort confirms first.
+
+### Director loop stabilization (2026-12-09)
+
+- **Fix (critical):** a real Planner `plan_ready` report was classified from a
+  missing attempt/turn binding as v1 history, so a reviewed and approved plan
+  failed the milestone with a misleading "version-1 record" message. The parent
+  now writes a versioned `workflow-director-turn-binding` custom entry through
+  the live child handle BEFORE every prompt (cold and warm turns); the Planner
+  question/plan and Orchestrator `run_end` producers resolve the newest binding
+  from their own branch. A v2 record without a binding is its own `unbound`
+  classification, and an incompatible child is refused before any prompt
+  without spending an attempt.
+- **Fix:** warm turns are atomic. `director_answer`/`director_feedback` consume
+  the PREVIOUS turn token, feedback invalidates the old plan authority before
+  the round, and resume mints a fresh turn token. The per-milestone question cap
+  is enforced on warm questions too.
+- **Fix:** the Director Orchestrator is admitted as a retained print-mode child
+  from its host-written lineage; the nested run keeps a bounded observation
+  across its own Build turns (`waitingFor` + `attempts[].outcome: "waiting"`)
+  and settles exactly once from the terminal `run_end`.
+- **Fix:** transitions target the first unresolved milestone in approved order,
+  retry clears stale report/cursor/token/wait fields and preserves attempt
+  history, a closed row clears `currentRef`, reload interrupts only live turns
+  (accepted/UNDONE dispositions survive), and refused transitions no longer
+  dispose the live child.
+- **Fix:** the approved roadmap is re-read for every dispatch/approve; a
+  milestone must quote a distinct, ordered span of the approved body. Plan paths
+  are contained to `.pi/plans/`, the reviewed body hash is checked, and the
+  milestone gate fails closed when the host exposes no approval UI.
+- **Fix:** `director_accept` consumes the exact live attempt/turn/child receipt
+  and never stages or commits. The deferred Git bridge is inactive; a legacy
+  `commitRequests` payload is ignored with a bounded
+  `director_commit_requests_ignored` note.
+- **Fix:** continuity wakes are keyed by the real session generation and the
+  run/row/attempt revision, cancel on every consumed decision and session
+  shutdown, and a superseded timer can no longer deliver a stale nudge. Start
+  and the next eligible milestone wake the parent instead of leaving it idle.
+- **UI:** status shows accepted/UNDONE counts, the next milestone, wait and
+  attempt, and the bound TODO list mirrors accepted/cancelled rows.
+
+### Director child reports and the session tree (2026-12-08)
+
+- **Fix (critical):** Director children were created with an in-memory
+  `SessionManager`, so `getSessionFile()` was `undefined` and every settlement
+  read (`readDirectorChildSettlement`) returned `undefined`. A Planner that had
+  written a plan was reported as `no_report`, and an Orchestrator could never
+  be accepted. `prepareChildSession` now always creates a durable session under
+  `<agentDir>/worktrees/<rootId>/sessions/`; `persistNode` only controls the
+  `root.json`/`nodes/*.json` records.
+- **Fix:** milestone transitions go through `director-run.ts`
+  (`beginPlanner` now takes a `nodeId`, `planDelivered`, `approveMilestone`,
+  `beginOrchestrator`, `runEnded`, `failMilestone`), so attempts/timeouts/caps
+  are real. A failed/interrupted row is reset through the documented retry
+  transition before dispatch, and the max-th attempt still runs.
+- **Fix:** the configured phase timeouts are enforced while the child runs
+  (prompt-vs-timer race, abort on timeout); `markStarted()` runs before the
+  awaited turn; settlement consults the controller phase (timeout / paused /
+  failed) instead of always writing `failed`. A failure now carries evidence:
+  phase, attempts, node/last tool, the child's last assistant text and its
+  session file, read from the persisted JSONL.
+- **Fix:** `director_accept` reads the same settlement and no longer falls back
+  to a `lastReport` that was never written.
+- **UI:** the session tree now renders `root → planner → reviewer` and
+  `root → orchestrator → builder` with a per-node progress bar, an active-node
+  marker (explicit owned child first, bounded freshness fallback) and frozen
+  elapsed for terminal nodes. The pinned widget shows the full indented tree
+  (up to 10 lines) and switches to the active path while a child is live.
+  `/worktree` opens a live overlay (`p` pause, `r` resume, `a` abort, `s` steer,
+  `e` expand, `Esc` close); `/worktree status` is compact, `/worktree tree` is
+  the full tree.
+- **Defaults:** `workflow.worktree.enabled` now defaults to **true**, so
+  reviewer and Build children persist without configuration. An explicit
+  `false` (global or project) remains the rollback. A prepare failure degrades
+  the reviewer/Build child to the legacy in-memory path with one warning (the
+  Build report never depended on the node/session file); Director
+  planner/orchestrator stay fail-closed because their report is read from the
+  child session file.
+- **Tool surface:** eleven `director_*` tools (`director_steer` added); the
+  steer is rendered as a `workflow-director-transcript` entry. No worktree
+  schema bump — progress reuses the persisted `activity.todos` field.
+
+### Director in the Terminal cycle (2026-12-08)
+
+- **Terminal** mode cycle is now `Default → Director → Plan → Orchestrator →
+  Build → Default` for Tab, `Ctrl+Alt+P` and `/workflow-cycle`. Desktop and
+  other non-Terminal hosts keep the four-mode ring and the published mode
+  choices are unchanged.
+- Director has two phases in one visible mode: **authoring** (no validated
+  run) borrows Plan's tools, shell and `.pi/plans/`-only write authority;
+  **execution** (any validated run, including `complete`/`interrupted`) keeps
+  the full Director instrument set. Authoring another roadmap after a bound
+  run needs a fresh session.
+- One roadmap approval starts the Director run automatically in the same root
+  session; the Orchestrator/Direct Build execution chooser is never opened for
+  a Director roadmap. The approved origin, `.pi/plans/` path, `-director-`
+  basename and whole-file hash are re-validated; a misnamed, edited or
+  unproven approval is retired without executing.
+- Leaving Director is refused while its run is `running`/`paused` or a child
+  holds exclusive custody (shared mode-transition gate).
+- `/role` and `/profile` now list **Director before Planner**; older role and
+  profile files without a Director entry still gain the built-in role and its
+  inherited profile slot without being rewritten.
+
+### Director mode (2026-12-08)
+
+- New root `director` mode and `/director`: author a roadmap in Plan mode, then
+  dispatch a Planner (depth 1) and an Orchestrator (depth 1) per milestone,
+  reusing the existing Plan↔Review and Orchestrator↔Build loops. The human
+  session is the Director root; worktree depth is capped at 2.
+- Ten `director_*` tools; the Director keeps the full Build-equivalent surface
+  and `/commit`. Approved-row auto-commit stays Orchestrator-only; a nested
+  Orchestrator writes `DirectorCommitRequest`s and `director_accept` applies
+  them through the new shared `row-commit.ts` bridge.
+- Worktree schema v2 (planner/orchestrator roles, refs, depth 2) with v1 read
+  fallback; `directorIntent`/`directorRun` persist and restore fail-closed with
+  an interrupted phase and `/director resume|retry|abort|skip`.
+- New docs: `docs/director.md`; `docs/session-worktree.md` now documents v2 and
+  the parity matrix.
+
+### Session worktree (opt-in, 2026-12-08)
+
+- The reviewer and each Build child can now be real persisted Pi sessions with
+  their own file, `parentSession` header and immutable `worktree-node` identity.
+  Opt-in via `workflow.worktree.enabled` (default false); the legacy in-memory
+  path remains the default and the full rollback.
+- New modules: `worktree-model.ts`, `worktree-config.ts`, `worktree-store.ts`,
+  `worktree-ledger.ts`, `worktree-session.ts`, `worktree-view.ts`,
+  `worktree-command.ts`. New `/worktree` read-only command and
+  `workflow-worktree` widget key; no new model tools.
+- `release` is terminal and first-wins; pause keeps the warm session. A child
+  session file lives in `<agentDir>/worktrees/<rootId>/sessions`, so `/resume`
+  cannot open a second writer.
+
 ## [0.21.0] - 2026-12-11
 
 Published **2026-12-11**: **0.21.0**, the first npm release after **0.17.5**.

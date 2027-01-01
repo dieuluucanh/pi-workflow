@@ -15,6 +15,12 @@
  */
 
 import {
+  parseDirectorCommitRequest,
+  type DirectorCommitRequest,
+} from "./director-protocol.ts";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
   normalizeOrchestratorChildContract,
   parseOrchestratorChildContract,
   type OrchestratorCommitPolicy,
@@ -25,6 +31,14 @@ import type {
   SkippedCheckSource,
 } from "./orchestrator-evidence.ts";
 import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
+import { scanShell } from "./shell-text.ts";
+import {
+  acceptanceCriteriaFromManifest,
+  parseAcceptanceManifest,
+  validateAcceptanceManifestCoverage,
+  validateAcceptanceManifestRoster,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
 
 const SKIPPED_SOURCES: ReadonlySet<string> = new Set([
   "declared_contract",
@@ -40,7 +54,7 @@ function isSkippedSource(value: unknown): value is SkippedCheckSource {
   return typeof value === "string" && SKIPPED_SOURCES.has(value);
 }
 
-export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 9 as const;
+export const ORCHESTRATOR_RUN_SCHEMA_VERSION = 10 as const;
 /** Snapshot shapes this module still loads (v1 pre-attempt, v2 pre-parent-review). */
 export const ORCHESTRATOR_RUN_LEGACY_SCHEMA_VERSION = 1 as const;
 export const ORCHESTRATOR_RUN_V2_SCHEMA_VERSION = 2 as const;
@@ -50,6 +64,7 @@ export const ORCHESTRATOR_RUN_V5_SCHEMA_VERSION = 5 as const;
 export const ORCHESTRATOR_RUN_V6_SCHEMA_VERSION = 6 as const;
 export const ORCHESTRATOR_RUN_V7_SCHEMA_VERSION = 7 as const;
 export const ORCHESTRATOR_RUN_V8_SCHEMA_VERSION = 8 as const;
+export const ORCHESTRATOR_RUN_V9_SCHEMA_VERSION = 9 as const;
 /**
  * The schema that introduced actionable parent Git handoffs. Pinned so a later
  * schema bump does not reclassify existing handoffs as archive-only.
@@ -66,6 +81,7 @@ const RESTORABLE_RUN_SCHEMA_VERSIONS: readonly number[] = [
   ORCHESTRATOR_RUN_V6_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V7_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_V8_SCHEMA_VERSION,
+  ORCHESTRATOR_RUN_V9_SCHEMA_VERSION,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
 ];
 
@@ -83,6 +99,7 @@ export type OrchestratorFailureKind =
   | "bootstrap"
   | "provider"
   | "execution_timeout"
+  | "stalled"
   | "tool_budget"
   | "report_timeout"
   | "policy"
@@ -93,6 +110,7 @@ const FAILURE_KINDS: ReadonlySet<string> = new Set([
   "bootstrap",
   "provider",
   "execution_timeout",
+  "stalled",
   "tool_budget",
   "report_timeout",
   "policy",
@@ -108,6 +126,7 @@ export function isHostFailureKind(
     kind === "bootstrap" ||
     kind === "provider" ||
     kind === "execution_timeout" ||
+    kind === "stalled" ||
     kind === "tool_budget" ||
     kind === "report_timeout"
   );
@@ -207,6 +226,12 @@ export interface OrchestratorAcceptanceItem {
   text: string;
   state: OrchestratorAcceptanceItemState;
   check?: OrchestratorAcceptanceCheck;
+  /**
+   * Restore-time diagnostic: the historical check and its evidence are intact,
+   * but its future command executable is unavailable on the current host
+   * (PATH/cwd changed). It never removes or rewrites the historical evidence.
+   */
+  unavailableReason?: string;
 }
 
 /**
@@ -255,6 +280,7 @@ export interface OrchestratorRequiredGit {
 /** Durable parent commit outcome for an accepted row (never child state). */
 export type OrchestratorCommitOutcome =
   | { state: "pending"; at: number }
+  | { state: "deferred"; at: number }
   | { state: "committed"; head: string; paths: string[]; at: number }
   | { state: "no_change"; at: number }
   | { state: "uncommitted"; reason: string; at: number }
@@ -375,6 +401,11 @@ export interface OrchestratorAcceptanceMachineSnapshot {
   satisfied: number;
   pending: number;
   coverageComplete: boolean;
+  /**
+   * True only when authoritative evidence for the row's checks was actually
+   * evaluated. Older receipts omit it; absence never means "complete".
+   */
+  coverageObserved?: boolean;
 }
 
 /**
@@ -523,6 +554,14 @@ export interface OrchestratorRunLineage {
 }
 
 /** Set on a successor run created to recover work from a sealed run. */
+export interface OrchestratorObligationRosterEntry {
+  sourceRunId: string;
+  sourceRef: string;
+  text: string;
+  outcome: "accepted" | "undone" | "verification_only";
+  requiredItemIds: string[];
+}
+
 export interface OrchestratorRunRecoveredFrom {
   runId: string;
   ref: string;
@@ -606,6 +645,8 @@ export interface OrchestratorRunRow {
   gitHandoff?: OrchestratorGitHandoff;
   /** Durable result of the parent's accepted-row commit attempt. */
   commitOutcome?: OrchestratorCommitOutcome;
+  /** A nested orchestrator's bounded request for the Director to commit. */
+  commitRequest?: DirectorCommitRequest;
   /**
    * Set when persisted state could not be reconciled safely on restore. It is
    * visible in status and blocks acceptance/handoff until an operator reviews
@@ -643,10 +684,32 @@ export interface OrchestratorRunStepObject {
 
 export type OrchestratorRunStep = string | OrchestratorRunStepObject;
 
+export type OrchestratorUserPauseSource =
+  | "operator_pause"
+  | "composer_escape"
+  | "host_pause"
+  | "overlay";
+
+/**
+ * A durable USER pause of the whole run, separate from row holds, attempt-cap
+ * pauses, interruption and stop. A write here records the pause fence before
+ * any await; live suspended-owner identities stay in memory.
+ */
+export interface OrchestratorRunUserPause {
+  pauseId: string;
+  requestedAt: number;
+  source: OrchestratorUserPauseSource;
+  state: "pausing" | "paused";
+  settledAt?: number;
+  reason?: string;
+}
+
 export interface OrchestratorRun {
   schemaVersion: typeof ORCHESTRATOR_RUN_SCHEMA_VERSION;
   runId: string;
   planPath?: string;
+  /** Reviewed requirements and canonical digest bound to this exact roster. */
+  acceptanceManifest?: AcceptanceManifest;
   title: string;
   rows: OrchestratorRunRow[];
   /** Resolved roots the model declared at start time. */
@@ -664,6 +727,10 @@ export interface OrchestratorRun {
   phaseUnsupported?: string;
   /** Set on a successor run created by linked recovery. */
   recoveredFrom?: OrchestratorRunRecoveredFrom;
+  /** Full original obligation roster preserved across linked recovery. */
+  obligationRoster?: OrchestratorObligationRosterEntry[];
+  /** A durable USER pause of parent work, separate from holds/stop/cap. */
+  userPause?: OrchestratorRunUserPause;
   createdAt: number;
   updatedAt: number;
 }
@@ -671,6 +738,7 @@ export interface OrchestratorRun {
 export interface CreateOrchestratorRunInput {
   title?: string;
   planPath?: string;
+  acceptanceManifest?: AcceptanceManifest;
   steps: readonly OrchestratorRunStep[];
   workspaces?: readonly OrchestratorRunWorkspace[];
   now?: number;
@@ -782,6 +850,107 @@ function sameAcceptanceCheck(
 const MAX_ACCEPTANCE_ITEMS = 50;
 const MAX_ACCEPTANCE_MATCH_CHARS = 300;
 
+// Commands a shell interprets itself: they have no executable file on PATH.
+const SHELL_WORDS = new Set([
+  "cd",
+  "echo",
+  "exit",
+  "export",
+  "false",
+  "mkdir",
+  "pwd",
+  "rem",
+  "set",
+  "test",
+  "true",
+  "type",
+  "where",
+]);
+
+/**
+ * A declared command check must be runnable on THIS host: a bare word that is
+ * neither a shell word nor an executable on PATH (for example `OK` meant as an
+ * output match) could never be verified, and the row contract is immutable
+ * after admission.
+ */
+function isExecutableProgram(program: string, cwd?: string): boolean {
+  const candidate = program.trim();
+  if (!candidate || candidate.startsWith("-")) return false;
+  const isFile = (filePath: string): boolean => {
+    try {
+      return fs.statSync(filePath).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const extensions =
+    process.platform === "win32"
+      ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+          .split(";")
+          .map((entry) => entry.trim())
+          .filter(Boolean)
+      : [""];
+  const withExtensions = (base: string): boolean => {
+    if (isFile(base)) return true;
+    if (process.platform === "win32") {
+      for (const extension of extensions) {
+        if (isFile(base + extension) || isFile(base + extension.toLowerCase())) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  if (/[\\/]/.test(candidate)) {
+    const resolved = path.isAbsolute(candidate)
+      ? candidate
+      : path.resolve(cwd ?? process.cwd(), candidate);
+    return withExtensions(resolved);
+  }
+  if (SHELL_WORDS.has(candidate.toLowerCase())) return true;
+  // A local script declared relative to the working directory is executable
+  // without a PATH entry (only a missing file fails).
+  if (withExtensions(path.resolve(cwd ?? process.cwd(), candidate))) return true;
+  for (const dir of String(process.env.PATH ?? "").split(path.delimiter)) {
+    if (!dir) continue;
+    if (withExtensions(path.join(dir, candidate))) return true;
+  }
+  return false;
+}
+
+/** Quote-aware command words for structural checks (argv preferred). */
+function acceptanceCommandWords(
+  match: string | undefined,
+  argv: readonly string[] | undefined,
+): string[] {
+  if (Array.isArray(argv) && argv.length > 0) return [...argv];
+  const text = match ?? "";
+  if (!text) return [];
+  try {
+    const scan = scanShell(text);
+    if (scan.segments.length === 1 && scan.segments[0]) {
+      return scan.segments[0].words.map((word) => word.value);
+    }
+  } catch {
+    /* fall through to a conservative whitespace tokenizer */
+  }
+  return text.split(/\s+/).filter(Boolean);
+}
+
+/** Explicit restore diagnostic when a persisted command cannot execute now. */
+export function acceptanceCheckUnavailableReason(
+  check: OrchestratorAcceptanceCheck | undefined,
+  cwd?: string,
+): string | undefined {
+  if (!check || check.kind !== "command") return undefined;
+  const words = acceptanceCommandWords(check.match, check.argv);
+  const program = words[0] ?? "";
+  if (program && isExecutableProgram(program, cwd)) return undefined;
+  return `required command executable ${
+    program ? `\`${program}\`` : "(missing)"
+  } is not available on this host (PATH or working directory may have changed); historical evidence is preserved, but a future execution needs the tool restored or a reviewed revision`;
+}
+
 /**
  * Parse a supplied check, refusing anything the evaluator cannot verify.
  *
@@ -792,22 +961,67 @@ const MAX_ACCEPTANCE_MATCH_CHARS = 300;
  */
 export function parseAcceptanceCheck(
   value: unknown,
+  options: { requireExecutable?: boolean; cwd?: string } = {},
 ): OrchestratorAcceptanceCheck | undefined {
   if (value === undefined) return undefined;
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("check must be an object with a supported kind");
+    throw new Error(
+      'check must be an object with a supported kind; example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}',
+    );
   }
   const record = value as Record<string, unknown>;
+  const rejectUnknown = (allowed: readonly string[]): void => {
+    const unknown = Object.keys(record).filter((key) => !allowed.includes(key));
+    if (unknown.length > 0) {
+      throw new Error(
+        `check has unsupported field(s) ${unknown.map((key) => `\`${key}\``).join(", ")} for kind \`${String(record.kind)}\`; supported fields: ${allowed.join(", ")}. Output assertions are separate and unsupported here. Example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}`,
+      );
+    }
+  };
   if (record.kind === "command") {
-    const match = cleanText(record.match).slice(0, MAX_ACCEPTANCE_MATCH_CHARS);
-    const argv = Array.isArray(record.argv)
-      ? record.argv
-          .map((word) => cleanText(word).slice(0, MAX_ACCEPTANCE_MATCH_CHARS))
-          .filter((word) => word.length > 0)
-      : undefined;
+    rejectUnknown(["kind", "match", "argv", "exitCode"]);
+    const hasMatch = record.match !== undefined;
+    const hasArgv = record.argv !== undefined;
+    if (hasMatch && hasArgv) {
+      throw new Error(
+        'a command check must use ONE representation: structured `argv` OR legacy `match`, never both. Example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}',
+      );
+    }
+    let match: string | undefined;
+    if (hasMatch) {
+      if (typeof record.match !== "string") {
+        throw new Error("a command check `match` must be a non-empty string");
+      }
+      match = cleanText(record.match).slice(0, MAX_ACCEPTANCE_MATCH_CHARS);
+      if (!match) throw new Error("a command check requires a non-empty `match` or `argv`");
+    }
+    let argv: string[] | undefined;
+    if (hasArgv) {
+      if (!Array.isArray(record.argv) || record.argv.length === 0) {
+        throw new Error("a command check `argv` must be a non-empty array of strings");
+      }
+      if (record.argv.length > 100) {
+        throw new Error("a command check `argv` is bounded to 100 tokens");
+      }
+      const words: string[] = [];
+      for (const word of record.argv) {
+        if (typeof word !== "string") {
+          throw new Error("every `argv` token must be a string");
+        }
+        const cleaned = word.trim();
+        if (!cleaned) {
+          throw new Error("empty or whitespace-only `argv` tokens are refused");
+        }
+        if (cleaned.length > MAX_ACCEPTANCE_MATCH_CHARS) {
+          throw new Error("an `argv` token exceeds the 300 character bound");
+        }
+        words.push(cleaned);
+      }
+      argv = words;
+    }
     if (!match && (!argv || argv.length === 0)) {
       throw new Error(
-        "a command check requires a non-empty `match` or `argv`",
+        'a command check requires a non-empty `match` or `argv`; example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}',
       );
     }
     const exitCode = record.exitCode === undefined ? 0 : record.exitCode;
@@ -819,6 +1033,18 @@ export function parseAcceptanceCheck(
     ) {
       throw new Error("a command check exitCode must be an integer 0..255");
     }
+    const programWords = acceptanceCommandWords(match, argv);
+    const program = programWords[0] ?? "";
+    if (
+      options.requireExecutable !== false &&
+      !isExecutableProgram(program, options.cwd)
+    ) {
+      throw new Error(
+        `command check \`${programWords.join(" ").slice(0, 120)}\` names ${
+          program ? `\`${program}\`` : "no program"
+        }, which is not an executable command on this host; declare an explicit argv (for example {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}) or use a path/review criterion`,
+      );
+    }
     return {
       kind: "command",
       ...(match ? { match } : {}),
@@ -827,24 +1053,34 @@ export function parseAcceptanceCheck(
     };
   }
   if (record.kind === "path") {
+    rejectUnknown(["kind", "path"]);
+    if (typeof record.path !== "string") {
+      throw new Error("a path check requires a non-empty `path`");
+    }
     const path = cleanText(record.path).slice(0, 500);
     if (!path) throw new Error("a path check requires a non-empty `path`");
     return { kind: "path", path };
   }
   if (record.kind === "coverage") {
+    rejectUnknown(["kind"]);
     return { kind: "coverage" };
   }
   throw new Error(
-    'check.kind must be "command", "path" or "coverage"',
+    'check.kind must be "command", "path" or "coverage"; example: {kind:"command", argv:["node","--test","tests/example.test.ts"], exitCode:0}',
   );
 }
 
-/** Parse one persisted check without throwing; malformed data is dropped. */
+/**
+ * Decode one persisted check structurally. Current executable availability is
+ * deliberately NOT a schema requirement: a missing tool / changed PATH must
+ * never discard a persisted row or its evidence. Malformed structure still
+ * fails closed.
+ */
 function restoreAcceptanceCheck(
   value: unknown,
 ): OrchestratorAcceptanceCheck | undefined {
   try {
-    return parseAcceptanceCheck(value);
+    return parseAcceptanceCheck(value, { requireExecutable: false });
   } catch {
     return undefined;
   }
@@ -1051,6 +1287,35 @@ export function createOrchestratorRun(
   }
   const primary = workspaces?.find((workspace) => workspace.primary);
   const rows = buildRows(input.steps, byId, primary);
+  if (input.acceptanceManifest) {
+    const roster = validateAcceptanceManifestRoster(
+      input.acceptanceManifest,
+      rows.map((row) => row.text),
+    );
+    if (!roster.ok) throw new Error(roster.reason);
+    const criteria = acceptanceCriteriaFromManifest(input.acceptanceManifest);
+    for (const row of rows) {
+      const additions = criteria.filter((criterion) => {
+        const requirement = input.acceptanceManifest!.requirements.find((item) => item.id === criterion.id)!;
+        return requirement.stepRef === row.ref;
+      });
+      const ids = new Set(row.acceptance.items.map((item) => item.id));
+      for (const addition of additions) {
+        if (ids.has(addition.id)) throw new Error(`duplicate acceptance requirement id ${addition.id}`);
+        ids.add(addition.id);
+      }
+      row.acceptance = {
+        ...row.acceptance,
+        status: "pending",
+        items: [
+          ...row.acceptance.items,
+          ...additions.map((criterion) => ({ ...criterion, state: "pending" as const })),
+        ],
+      };
+    }
+    const coverage = validateAcceptanceManifestCoverage(input.acceptanceManifest, rows);
+    if (!coverage.ok) throw new Error(coverage.reason);
+  }
   const title = (input.title ?? "").trim() || "Orchestrator work";
   const slug = title
     .toLowerCase()
@@ -1061,6 +1326,7 @@ export function createOrchestratorRun(
     schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION,
     runId: `run-${now.toString(36)}-${slug}`,
     ...(input.planPath ? { planPath: input.planPath } : {}),
+    ...(input.acceptanceManifest ? { acceptanceManifest: input.acceptanceManifest } : {}),
     title,
     rows,
     ...(workspaces ? { workspaces } : {}),
@@ -1418,7 +1684,9 @@ export function recordReportIfCurrent(
     run: touch(
       clearBlockedReason(run),
       {
-        phase: "idle",
+        // A user pause stays effective through settlement: record the report
+        // once without clearing the root pause fence.
+        phase: run.userPause ? "paused" : "idle",
         rows: run.rows.map((candidate) =>
           candidate.ref === rowRef
             ? {
@@ -1637,7 +1905,7 @@ export function recordFailureIfCurrent(
     run: touch(
       run,
       {
-        phase: "interrupted",
+        phase: run.userPause ? "paused" : "interrupted",
         blockedReason: reason,
         rows: run.rows.map((candidate) =>
           candidate.ref === rowRef
@@ -1988,15 +2256,20 @@ export function normalizeAcceptanceReviews(
 
 function machineAcceptanceSnapshot(
   items: readonly OrchestratorAcceptanceItem[],
+  coverageObserved = true,
 ): OrchestratorAcceptanceMachineSnapshot {
   const machine = items.filter((item) => item.check !== undefined);
+  const pending = machine.filter((item) => item.state === "pending").length;
   return {
     required: machine.length,
     satisfied: machine.filter(
       (item) => item.state === "satisfied" || item.state === "waived",
     ).length,
-    pending: machine.filter((item) => item.state === "pending").length,
-    coverageComplete: true,
+    pending,
+    // Truthful coverage: complete only when the checks were observed AND
+    // nothing is left pending. Never a hardcoded `true`.
+    coverageComplete: coverageObserved && pending === 0,
+    coverageObserved,
   };
 }
 
@@ -2375,7 +2648,11 @@ export function setRunPhase(
     phase === "interrupted" || phase === "paused"
       ? run
       : clearBlockedReason(run);
-  return touch(base, { phase });
+  const withoutPause =
+    isTerminalRunPhase(phase) && base.userPause !== undefined
+      ? (({ userPause: _drop, ...rest }) => rest)(base)
+      : base;
+  return touch(withoutPause, { phase });
 }
 
 /**
@@ -2441,6 +2718,82 @@ export function runRowsSettledByAuthority(run: OrchestratorRun): boolean {
       return authority === "accepted" || authority === "disposed";
     })
   );
+}
+
+/** One native row reduced to its authority classification. */
+export interface OrchestratorRunRowClassification {
+  ref: string;
+  authority: OrchestratorRowAuthority;
+  /** True when the row carries a committed undone disposition. */
+  disposed: boolean;
+  dispositionKind?: OrchestratorRowDispositionKind;
+  /** The flattened roster status: the disposition kind, else the authority. */
+  status: string;
+}
+
+/**
+ * One pure native classification of a run's rows, shared by closure, active
+ * work and reporting. It is derived from the run record alone (never the
+ * mutable TODO list), so a flattened status string can never be mistaken for
+ * open work: a disposed row is closed, and only open/reported/held rows are
+ * outstanding. `outstanding` is the positive-evidence count a parent waits
+ * on; `rosterClosed` is the negative proof that nothing is left to do.
+ */
+export interface OrchestratorRunClassification {
+  rows: OrchestratorRunRowClassification[];
+  total: number;
+  accepted: number;
+  disposed: number;
+  open: number;
+  reported: number;
+  held: number;
+  /** Rows still needing an owner action: open + reported + held. */
+  outstanding: number;
+  /** True when every row is closed (accepted or disposed) and there is one. */
+  rosterClosed: boolean;
+}
+
+export function classifyOrchestratorRun(
+  run: OrchestratorRun | undefined,
+): OrchestratorRunClassification {
+  const rows = run?.rows ?? [];
+  const classified: OrchestratorRunRowClassification[] = rows.map(
+    (row): OrchestratorRunRowClassification => {
+      const authority = rowAuthority(row);
+      const dispositionKind = row.disposition?.kind;
+      return {
+        ref: row.ref,
+        authority,
+        disposed: row.disposition !== undefined,
+        ...(dispositionKind === undefined ? {} : { dispositionKind }),
+        status: String(dispositionKind ?? authority),
+      };
+    },
+  );
+  let accepted = 0;
+  let disposed = 0;
+  let open = 0;
+  let reported = 0;
+  let held = 0;
+  for (const row of classified) {
+    if (row.authority === "accepted") accepted += 1;
+    else if (row.authority === "disposed") disposed += 1;
+    else if (row.authority === "open") open += 1;
+    else if (row.authority === "reported") reported += 1;
+    else if (row.authority === "held") held += 1;
+  }
+  return {
+    rows: classified,
+    total: classified.length,
+    accepted,
+    disposed,
+    open,
+    reported,
+    held,
+    outstanding: open + reported + held,
+    rosterClosed:
+      classified.length > 0 && accepted + disposed === classified.length,
+  };
 }
 
 /**
@@ -2571,6 +2924,73 @@ export function recordStopRecheck(
   );
 }
 
+/** True while a durable USER pause fence is held on this run. */
+export function userPauseActive(run: OrchestratorRun | undefined): boolean {
+  return run?.userPause !== undefined;
+}
+
+/** Establish the durable user-pause fence BEFORE any awaited quiesce. */
+export function beginUserPause(
+  run: OrchestratorRun,
+  input: {
+    pauseId: string;
+    source: OrchestratorUserPauseSource;
+    reason?: string;
+    now?: number;
+  },
+): OrchestratorRun {
+  if (isTerminalRunPhase(run.phase)) return run;
+  const at = input.now ?? Date.now();
+  return touch(
+    run,
+    {
+      phase: "paused",
+      userPause: {
+        pauseId: cleanText(input.pauseId),
+        requestedAt: at,
+        source: input.source,
+        state: "pausing",
+        ...(input.reason
+          ? { reason: cleanText(input.reason).slice(0, 500) }
+          : {}),
+      },
+    },
+    at,
+  );
+}
+
+/** Mark the exact user pause acknowledged/settled; idempotent on a match. */
+export function settleUserPause(
+  run: OrchestratorRun,
+  input: { pauseId: string; now?: number },
+): OrchestratorRun {
+  const pause = run.userPause;
+  if (!pause || pause.pauseId !== cleanText(input.pauseId)) return run;
+  if (pause.state === "paused") return run;
+  const at = input.now ?? Date.now();
+  return touch(
+    run,
+    { userPause: { ...pause, state: "paused", settledAt: at } },
+    at,
+  );
+}
+
+/** Clear the exact user pause, optionally writing the next phase. */
+export function clearUserPause(
+  run: OrchestratorRun,
+  input: { pauseId?: string; phase?: OrchestratorRunPhase; now?: number } = {},
+): OrchestratorRun {
+  const pause = run.userPause;
+  if (!pause) return input.phase ? touch(run, { phase: input.phase }, input.now) : run;
+  if (input.pauseId && pause.pauseId !== cleanText(input.pauseId)) return run;
+  const { userPause: _drop, ...rest } = run;
+  return touch(
+    rest,
+    input.phase ? { phase: input.phase } : {},
+    input.now,
+  );
+}
+
 /** Persist a durable nonterminal hold on one row. */
 export function setRowHold(
   run: OrchestratorRun,
@@ -2586,6 +3006,21 @@ export function setRowHold(
   const row = runRow(run, rowRef);
   if (!row) return run;
   if (row.disposition || row.acceptance.status === "accepted") return run;
+  if (input.cause === "prerequisite") {
+    const edges = row.dependsOn ?? [];
+    const valid =
+      edges.length > 0 &&
+      edges.every((dep) => {
+        const refNum = Number(dep);
+        return (
+          /^\d+$/.test(dep) &&
+          refNum > 0 &&
+          refNum < Number(row.ref) &&
+          runRow(run, dep) !== undefined
+        );
+      });
+    if (!valid) return run;
+  }
   const at = input.now ?? Date.now();
   const revision = nextRevision(row.revision);
   const hold: OrchestratorRunHold = {
@@ -2701,24 +3136,27 @@ export type RecoveryResult =
 
 const RECOVERY_TEXT_MAX = 4_000;
 
+export const ORCHESTRATOR_OBLIGATION_ROSTER_LIMIT = 200;
+
 function recoveryRow(
   run: OrchestratorRun,
   source: OrchestratorRunRow,
   remainingWork: string,
   at: number,
+  sourceRunId: string = run.runId,
 ): OrchestratorRunRow {
   const latest = latestAttempt(source)?.attemptId ?? null;
   const authority = rowAuthority(source);
   const kind = authority === "accepted" ? "accepted" : "undone";
   const logicalId =
-    source.lineage?.logicalId ?? `logical-${run.runId}-${source.ref}`;
+    source.lineage?.logicalId ?? `logical-${sourceRunId}-${source.ref}`;
   const items = source.acceptance.items.map((item) => ({
     ...item,
     state: "pending" as const,
   }));
   return {
     ref: String(run.rows.length + 1),
-    text: `[recovery ${run.runId}/${source.ref}] ${remainingWork}`,
+    text: `[recovery ${sourceRunId}/${source.ref}] ${remainingWork}`,
     ...(source.workspaceId ? { workspaceId: source.workspaceId } : {}),
     ...(source.cwd ? { cwd: source.cwd } : {}),
     revision: 0,
@@ -2742,7 +3180,7 @@ function recoveryRow(
     lineage: {
       logicalId,
       source: {
-        runId: run.runId,
+        runId: sourceRunId,
         ref: source.ref,
         attemptId: latest,
         revision: source.revision,
@@ -2868,32 +3306,105 @@ export function createSuccessorRunForRecovery(
     };
   }
   const at = input.now ?? Date.now();
+  const steps = sourceRun.rows.map((sourceRow) => {
+    const selected = sourceRow.ref === checked.row.ref;
+    const criteria = sourceRow.acceptance.items.map((item) => ({
+      id: item.id,
+      text: item.text,
+      ...(item.check ? { check: item.check } : {}),
+    }));
+    return {
+      text: selected
+        ? `[recovery ${sourceRun.runId}/${sourceRow.ref}] ${checked.remainingWork}`
+        : `[verification-only ${sourceRun.runId}/${sourceRow.ref}] Revalidate ${sourceRow.text}`,
+      ...(sourceRow.workspaceId ? { workspace: sourceRow.workspaceId } : {}),
+      ...(sourceRow.contract.hardConstraints.length > 0
+        ? { hardConstraints: sourceRow.contract.hardConstraints }
+        : {}),
+      ...(sourceRow.contract.forbiddenTools.length > 0
+        ? { forbiddenTools: sourceRow.contract.forbiddenTools }
+        : {}),
+      ...(sourceRow.contract.shellQuarantine ? { shellQuarantine: true } : {}),
+      ...(sourceRow.contract.commitPolicy
+        ? { commitPolicy: sourceRow.contract.commitPolicy }
+        : {}),
+      ...(criteria.length > 0 ? { acceptance: criteria } : {}),
+      ...(sourceRow.dependsOn && sourceRow.dependsOn.length > 0
+        ? { dependsOn: sourceRow.dependsOn }
+        : {}),
+    };
+  });
   const successor = createOrchestratorRun({
     title: `${sourceRun.title} (recovery)`,
     ...(sourceRun.planPath ? { planPath: sourceRun.planPath } : {}),
-    steps: [
-      { text: `[recovery ${sourceRun.runId}/${checked.row.ref}] ${checked.remainingWork}` },
-    ],
+    steps,
     ...(sourceRun.workspaces ? { workspaces: sourceRun.workspaces } : {}),
     now: at,
   });
-  const row = recoveryRow(successor, checked.row, checked.remainingWork, at);
-  row.ref = "1";
+  let selectedRow: OrchestratorRunRow | undefined;
+  const rows = successor.rows.map((createdRow, index) => {
+    const sourceRow = sourceRun.rows[index];
+    if (!sourceRow) return createdRow;
+    const selected = sourceRow.ref === checked.row.ref;
+    const sourceAuthority = rowAuthority(sourceRow);
+    const logicalId =
+      sourceRow.lineage?.logicalId ?? `logical-${sourceRun.runId}-${sourceRow.ref}`;
+    const lineage = {
+      logicalId,
+      source: {
+        runId: sourceRun.runId,
+        ref: sourceRow.ref,
+        attemptId: latestAttempt(sourceRow)?.attemptId ?? null,
+        revision: sourceRow.revision,
+        kind: (sourceAuthority === "accepted" ? "accepted" : "undone") as "accepted" | "undone",
+      },
+      observedRounds: (sourceRow.lineage?.observedRounds ?? 0) + sourceRow.attempts.length,
+      unknownHistory:
+        sourceRow.attemptsUnknown === true || sourceRow.lineage?.unknownHistory === true,
+      recoveredAt: at,
+    };
+    const row: OrchestratorRunRow = { ...createdRow, lineage };
+    if (selected) selectedRow = row;
+    return row;
+  });
+  if (!selectedRow) {
+    return {
+      ok: false,
+      code: "unknown_source",
+      reason: "The source row could not be preserved in the recovery roster.",
+    };
+  }
+  const obligationRoster: OrchestratorObligationRosterEntry[] = sourceRun.rows.map((sourceRow) => {
+    const authority = rowAuthority(sourceRow);
+    return {
+      sourceRunId: sourceRun.runId,
+      sourceRef: sourceRow.ref,
+      text: sourceRow.text,
+      outcome:
+        sourceRow.ref === checked.row.ref
+          ? "undone"
+          : authority === "accepted"
+            ? "accepted"
+            : "verification_only",
+      requiredItemIds: sourceRow.acceptance.items.map((item) => item.id),
+    };
+  });
   const run = touch(
     successor,
     {
-      rows: [row],
+      rows,
+      obligationRoster,
       recoveredFrom: {
         runId: sourceRun.runId,
         ref: checked.row.ref,
         attemptId: latestAttempt(checked.row)?.attemptId ?? null,
         revision: checked.row.revision,
-        logicalId: row.lineage?.logicalId ?? `logical-${sourceRun.runId}-${checked.row.ref}`,
+        logicalId: selectedRow.lineage?.logicalId ?? `logical-${sourceRun.runId}-${checked.row.ref}`,
       },
     },
     at,
   );
-  return { ok: true, run, row };
+  return { ok: true, run, row: selectedRow };
 }
 
 /**
@@ -2925,6 +3436,35 @@ export function workspaceForRow(
   }
   if (!row?.cwd) return undefined;
   return run.workspaces?.find((workspace) => workspace.root === row.cwd);
+}
+
+export function validateObligationRosterCoverage(run: OrchestratorRun):
+  | { ok: true }
+  | { ok: false; reason: string } {
+  if (!run.obligationRoster) return { ok: true };
+  for (const entry of run.obligationRoster) {
+    const matches = run.rows.filter(
+      (row) =>
+        row.lineage?.source?.runId === entry.sourceRunId &&
+        row.lineage?.source?.ref === entry.sourceRef,
+    );
+    if (matches.length !== 1) {
+      return {
+        ok: false,
+        reason: `original obligation ${entry.sourceRunId}/${entry.sourceRef} is not represented exactly once in the current roster`,
+      };
+    }
+    const ids = new Set(matches[0]!.acceptance.items.map((item) => item.id));
+    for (const id of entry.requiredItemIds) {
+      if (!ids.has(id)) {
+        return {
+          ok: false,
+          reason: `original obligation ${entry.sourceRunId}/${entry.sourceRef} is missing required check ${id}`,
+        };
+      }
+    }
+  }
+  return { ok: true };
 }
 
 export function runRow(run: OrchestratorRun, ref: string): OrchestratorRunRow | undefined {
@@ -3562,6 +4102,10 @@ function restoreAcceptanceDecision(
       satisfied: snapshot.satisfied as number,
       pending: snapshot.pending as number,
       coverageComplete: snapshot.coverageComplete as boolean,
+      // Optional addition: older receipts omit it; never infer "observed".
+      ...(typeof snapshot.coverageObserved === "boolean"
+        ? { coverageObserved: snapshot.coverageObserved }
+        : {}),
     },
   };
 }
@@ -3589,7 +4133,14 @@ function restoreAcceptance(value: unknown): OrchestratorRowAcceptance | undefine
       if (!check) return undefined;
     }
     seen.add(id);
-    items.push({ id, text, state: item.state, ...(check ? { check } : {}) });
+    const unavailableReason = acceptanceCheckUnavailableReason(check);
+    items.push({
+      id,
+      text,
+      state: item.state,
+      ...(check ? { check } : {}),
+      ...(unavailableReason ? { unavailableReason } : {}),
+    });
   }
   const evidence: string[] = [];
   for (const entry of acceptance.evidence) {
@@ -3753,6 +4304,12 @@ function restoreRow(
     if (parsed.ok) commitOutcome = parsed.value;
     else repairReason = `The commit outcome could not be restored: ${parsed.reason}.`;
   }
+  let commitRequest: DirectorCommitRequest | undefined;
+  if (row.commitRequest !== undefined) {
+    const parsed = parseDirectorCommitRequest(row.commitRequest);
+    if (parsed.ok) commitRequest = parsed.value;
+    else repairReason = `The commit request could not be restored: ${parsed.reason}.`;
+  }
   if (invalidEdge) {
     repairReason =
       repairReason ??
@@ -3772,6 +4329,7 @@ function restoreRow(
     ...(requiredGit ? { requiredGit } : {}),
     ...(gitHandoff ? { gitHandoff } : {}),
     ...(commitOutcome ? { commitOutcome } : {}),
+    ...(commitRequest ? { commitRequest } : {}),
     ...(repairReason ? { repairReason } : {}),
   };
 }
@@ -3903,6 +4461,8 @@ export function restoreCommitOutcome(
   switch (record.state) {
     case "pending":
       return { ok: true, value: { state: "pending", at } };
+    case "deferred":
+      return { ok: true, value: { state: "deferred", at } };
     case "no_change":
       return { ok: true, value: { state: "no_change", at } };
     case "committed": {
@@ -4495,6 +5055,45 @@ export function restoreOrchestratorRunOutcome(
       };
 }
 
+function restoreUserPause(value: unknown): OrchestratorRunUserPause | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const pauseId =
+    typeof record.pauseId === "string" ? record.pauseId.trim() : "";
+  if (!pauseId) return undefined;
+  const source = record.source;
+  if (
+    source !== "operator_pause" &&
+    source !== "composer_escape" &&
+    source !== "host_pause" &&
+    source !== "overlay"
+  ) {
+    return undefined;
+  }
+  if (record.state !== "pausing" && record.state !== "paused") return undefined;
+  const requestedAt =
+    typeof record.requestedAt === "number" && Number.isFinite(record.requestedAt)
+      ? record.requestedAt
+      : undefined;
+  if (requestedAt === undefined) return undefined;
+  const settledAt =
+    typeof record.settledAt === "number" && Number.isFinite(record.settledAt)
+      ? record.settledAt
+      : undefined;
+  const reason =
+    typeof record.reason === "string" && record.reason.trim()
+      ? record.reason.trim().slice(0, 500)
+      : undefined;
+  return {
+    pauseId,
+    requestedAt,
+    source,
+    state: record.state,
+    ...(settledAt === undefined ? {} : { settledAt }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
 function restoreOrchestratorRunValue(
   value: unknown,
   version: number,
@@ -4522,9 +5121,29 @@ function restoreOrchestratorRunValue(
     // Never drop a row that carries Git state: a dropped required-merge row is
     // exactly how a handoff becomes silently invisible after a reload.
     const salvaged = salvageGitRow(entry);
-    if (salvaged) rows.push(salvaged);
+    if (salvaged) {
+      rows.push(salvaged);
+      continue;
+    }
+    // A malformed/ambiguous persisted row must never silently disappear into
+    // a partially decoded "successfully restored" roster. Return a safe
+    // unreadable-run result so the restore path refuses to start over it.
+    return undefined;
   }
-  if (rows.length === 0) return undefined;
+  if (rows.length === 0 || rows.length !== record.rows.length) return undefined;
+  let acceptanceManifest: AcceptanceManifest | undefined;
+  if (record.acceptanceManifest !== undefined) {
+    const parsedManifest = parseAcceptanceManifest(record.acceptanceManifest);
+    if (!parsedManifest.ok) return undefined;
+    acceptanceManifest = parsedManifest.value;
+    const roster = validateAcceptanceManifestRoster(
+      acceptanceManifest,
+      rows.map((row) => row.text),
+    );
+    if (!roster.ok) return undefined;
+    const coverage = validateAcceptanceManifestCoverage(acceptanceManifest, rows);
+    if (!coverage.ok) return undefined;
+  }
   const restoredPhase = restorePhase(record.phase);
   const phase = restoredPhase.phase;
   let stopIntent = restoreStopIntent(record.stopIntent, runId);
@@ -4557,10 +5176,37 @@ function restoreOrchestratorRunValue(
   const stopReceipt =
     phase === "cancelled" ? restoreStopReceipt(record.stopReceipt, runId) : undefined;
   const recoveredFrom = restoreRecoveredFrom(record.recoveredFrom);
+  let obligationRoster: OrchestratorObligationRosterEntry[] | undefined;
+  if (record.obligationRoster !== undefined) {
+    if (!Array.isArray(record.obligationRoster) || record.obligationRoster.length > 200) return undefined;
+    obligationRoster = [];
+    for (const entry of record.obligationRoster) {
+      if (!entry || typeof entry !== "object") return undefined;
+      const value = entry as Partial<OrchestratorObligationRosterEntry>;
+      if (
+        typeof value.sourceRunId !== "string" ||
+        typeof value.sourceRef !== "string" ||
+        typeof value.text !== "string" ||
+        (value.outcome !== "accepted" && value.outcome !== "undone" && value.outcome !== "verification_only") ||
+        !Array.isArray(value.requiredItemIds) ||
+        !value.requiredItemIds.every((id) => typeof id === "string")
+      ) return undefined;
+      obligationRoster.push({
+        sourceRunId: value.sourceRunId,
+        sourceRef: value.sourceRef,
+        text: value.text,
+        outcome: value.outcome,
+        requiredItemIds: [...value.requiredItemIds],
+      });
+    }
+  }
+  const userPause =
+    phase === "paused" ? restoreUserPause(record.userPause) : undefined;
   return migrateRunToV9({
     schemaVersion: ORCHESTRATOR_RUN_SCHEMA_VERSION,
     runId,
     ...(typeof record.planPath === "string" ? { planPath: record.planPath } : {}),
+    ...(acceptanceManifest ? { acceptanceManifest } : {}),
     title: typeof record.title === "string" && record.title.trim() ? record.title : "Orchestrator work",
     rows,
     ...(workspaces ? { workspaces } : {}),
@@ -4576,6 +5222,8 @@ function restoreOrchestratorRunValue(
       ? { phaseUnsupported: restoredPhase.unsupportedPhase }
       : {}),
     ...(recoveredFrom ? { recoveredFrom } : {}),
+    ...(obligationRoster ? { obligationRoster } : {}),
+    ...(userPause ? { userPause } : {}),
     createdAt: typeof record.createdAt === "number" ? record.createdAt : Date.now(),
     updatedAt: typeof record.updatedAt === "number" ? record.updatedAt : Date.now(),
   });

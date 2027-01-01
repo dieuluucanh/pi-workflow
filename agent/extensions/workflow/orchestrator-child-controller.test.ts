@@ -18,6 +18,7 @@ import assert from "node:assert/strict";
 
 import {
   createOrchestratorChildController,
+  formatDeadlineNudge,
   type ChildSettledInput,
   type CreateChildInput,
   type OrchestratorChildOp,
@@ -434,6 +435,38 @@ test("controller: settle publishes the child's stats", async () => {
   assert.equal(controller.state().phase, "idle");
 });
 
+test("controller: report wake is delivered only after the controller enters reported", async () => {
+  const fake = makeChild();
+  const states: string[] = [];
+  let phaseInSettle: string | undefined;
+  let phaseInReported: string | undefined;
+  let disposeInReported = -1;
+  const controller = createOrchestratorChildController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+    buildPrompt: () => "kickoff",
+    onState: (state) => {
+      if (states.at(-1) !== state.phase) states.push(state.phase);
+    },
+    onSettled: () => {
+      phaseInSettle = controller.state().phase;
+      return undefined;
+    },
+    onReported: () => {
+      phaseInReported = controller.state().phase;
+      disposeInReported = fake.calls.disposes;
+    },
+  });
+  await controller.start(BASE);
+  fake.emit({ type: "agent_settled" });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(phaseInSettle, "settling");
+  assert.equal(phaseInReported, "reported");
+  assert.equal(disposeInReported, 0);
+  assert.deepEqual(states, ["starting", "running", "settling", "reported"]);
+  assert.equal((await controller.releaseForAcceptance("a1")).ok, true);
+  assert.equal(fake.calls.disposes, 1);
+});
+
 test("controller: the settle event carries the final todos and policy refusals", async () => {
   const fake = makeChild({ model: { provider: "open", id: "m" } });
   const { controller, settled } = makeController({
@@ -481,6 +514,37 @@ test("controller: the settle event carries the final todos and policy refusals",
   assert.match(input.policyRefusals[0] ?? "", /Commit policy is 'never'/);
 });
 
+test("controller: validated empty TODO snapshot clears the parent view, malformed snapshot keeps it", async () => {
+  const fake = makeChild();
+  const { controller, states } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "open/m" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "tool_execution_end",
+    toolName: "workflow_todo",
+    isError: false,
+    result: { details: { todos: [{ step: 1, text: "keep me", status: "pending" }] } },
+  });
+  assert.equal(controller.state().todos.length, 1);
+  fake.emit({
+    type: "tool_execution_end",
+    toolName: "workflow_todo",
+    isError: false,
+    result: { details: { todos: [] } },
+  });
+  assert.deepEqual(controller.state().todos, []);
+  assert.equal(states.at(-1)?.todos.length, 0);
+  // Omitted details are not an explicit clear.
+  fake.emit({
+    type: "tool_execution_end",
+    toolName: "workflow_todo",
+    isError: false,
+    result: { details: {} },
+  });
+  assert.deepEqual(controller.state().todos, []);
+});
+
 test("controller: a hung settle report fails, releases and never wedges settling", async () => {
   const fake = makeChild();
   const { controller, errors } = makeController({
@@ -498,7 +562,7 @@ test("controller: a hung settle report fails, releases and never wedges settling
   assert.equal(fake.calls.disposes, 1);
 });
 
-test("controller: stats are not republished when nothing changed", async () => {
+test("controller: stats reads are bounded and the final read is not skipped", async () => {
   let reads = 0;
   const fake = makeChild({
     model: { provider: "open", id: "m" },
@@ -516,15 +580,32 @@ test("controller: stats are not republished when nothing changed", async () => {
     create: async () => ({ ok: true, child: fake.child, modelLabel: "open/m" }),
   });
   await controller.start(BASE);
+  const readsAfterStart = reads;
+  assert.ok(readsAfterStart >= 1, "start takes one read");
   const before = states.length;
-  fake.emit({ type: "entry_appended", entry: { type: "message" } });
-  fake.emit({ type: "entry_appended", entry: { type: "message" } });
-  fake.emit({ type: "entry_appended", entry: { type: "message" } });
-  assert.ok(reads >= 3, "the child is probed on each boundary");
+  // A burst of entries used to probe O(entries) stats on every event.
+  for (let index = 0; index < 20; index += 1) {
+    fake.emit({ type: "entry_appended", entry: { type: "message" } });
+  }
+  fake.emit({ type: "message_end", message: {} });
+  assert.equal(
+    reads,
+    readsAfterStart,
+    "entry/message events are not a stats boundary",
+  );
   assert.equal(
     states.length - before,
     0,
     "an unchanged stats snapshot is not republished",
+  );
+  // A completed turn reads once; settlement takes the final exact read.
+  fake.emit({ type: "agent_end", messages: [] });
+  assert.equal(reads, readsAfterStart + 1, "agent_end probes once");
+  fake.emit({ type: "agent_settled" });
+  assert.equal(
+    reads,
+    readsAfterStart + 2,
+    "settlement takes the final exact read",
   );
 });
 
@@ -2048,4 +2129,131 @@ test("controller: stop and abort release a reported child once and keep the repo
   assert.equal(aborted.controller.state().continueUntil, undefined);
   assert.equal(aborted.child.disposeCalls, 1, "released exactly once");
   assert.equal(aborted.settled(), 1, "abort never rewrites the landed report");
+});
+
+test("controller: SDK-shaped write/edit ends join starts, dedupe ends and ignore errors", async () => {
+  const fake = makeChild();
+  const { controller, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  // SDK shape: arguments are on the start; the end has no args.
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "m1",
+    toolName: "edit",
+    args: { path: "src/a.ts" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m1",
+    toolName: "edit",
+    isError: false,
+    durationMs: 5,
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m1",
+    toolName: "edit",
+    isError: false,
+    durationMs: 5,
+  });
+  // Out-of-order parallel calls still join by call id.
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "m2",
+    toolName: "write",
+    args: { path: "src/b.ts" },
+  });
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "m3",
+    toolName: "write",
+    args: { path: "src/c.ts" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m3",
+    toolName: "write",
+    isError: false,
+    durationMs: 2,
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m2",
+    toolName: "write",
+    isError: false,
+    durationMs: 3,
+  });
+  // Denied/errored and unproved calls never become mutations.
+  fake.emit({
+    type: "tool_execution_start",
+    toolCallId: "m4",
+    toolName: "edit",
+    args: { path: "src/denied.ts" },
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m4",
+    toolName: "edit",
+    isError: true,
+    durationMs: 1,
+  });
+  fake.emit({
+    type: "tool_execution_end",
+    toolCallId: "m5",
+    toolName: "edit",
+    isError: false,
+    durationMs: 1,
+  });
+  fake.emit({ type: "agent_end", messages: [{ role: "assistant", content: "done" }] });
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  const input = settled[0] as ChildSettledInput;
+  assert.deepEqual(input.evidence.mutations.map((m) => m.path).sort(), ["src/a.ts", "src/b.ts", "src/c.ts"]);
+  assert.equal(input.evidence.mutationRetention?.observed, 3);
+});
+
+test("controller: an error-only assistant message fails once without a retry event", async () => {
+  const fake = makeChild();
+  const { controller, errors, settled } = makeController({
+    create: async () => ({ ok: true, child: fake.child, modelLabel: "fake/model" }),
+  });
+  await controller.start(BASE);
+  fake.emit({
+    type: "message_end",
+    message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 503 service unavailable" },
+  });
+  fake.emit({
+    type: "agent_end",
+    messages: [{ role: "assistant", stopReason: "error", errorMessage: "HTTP 503 service unavailable" }],
+  });
+  fake.emit({ type: "agent_settled" });
+  await settledTick();
+  assert.equal(errors.length, 1);
+  assert.match(errors[0] ?? "", /HTTP 503/);
+  assert.equal(settled.length, 0, "an error-only settlement is not a completion report");
+  assert.equal(controller.state().phase, "disposed");
+});
+
+// ── Deadline nudge composition (plan row 15) ─────────────────────────
+
+test("deadline nudge names the outstanding check and never fails a quiet child", () => {
+  const text = formatDeadlineNudge({
+    leftSeconds: 30,
+    activeSeconds: 120,
+    progressAgeSeconds: 12,
+    advisory: "Outstanding required check(s): tests (command).",
+  });
+  assert.match(text, /Outstanding required check\(s\): tests \(command\)/);
+  assert.match(text, /last observed progress 12s ago/);
+  assert.match(text, /is NOT a failure/);
+  assert.match(text, /do not replace a broad required check/);
+  assert.match(text, /do not start another broad suite/i);
+});
+
+test("deadline nudge states unknown progress instead of inventing one", () => {
+  const text = formatDeadlineNudge({ leftSeconds: 10, activeSeconds: 5 });
+  assert.match(text, /no progress observed yet/);
+  assert.doesNotMatch(text, /Outstanding required check/);
 });

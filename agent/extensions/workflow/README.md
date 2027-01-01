@@ -34,7 +34,7 @@ is a prompt convention, not a mechanical cage.
 
 ## Features
 
-- **Plan / Build duality** — `Plan` tool gating (`edit`/`write` blocked in plan), `Build` restores full tools; **Tab** completes the highlighted suggestion while a list is open and otherwise cycles Default → Plan → Orchestrator → Build (`Ctrl+Alt+P` always cycles; a managed worker omits Orchestrator), `--workflow-plan` flag. Hosts that render generic contributions (Pi Desktop) get one current-mode control bound to the same cycle through `/workflow-cycle`.
+- **Plan / Build duality** — `Plan` tool gating (`edit`/`write` blocked in plan), `Build` restores full tools; **Tab** completes the highlighted suggestion while a list is open and otherwise cycles modes (`Ctrl+Alt+P` always cycles): **Terminal** hosts cycle Default → Director → Plan → Orchestrator → Build, while Desktop/non-Terminal hosts keep Default → Plan → Orchestrator → Build. A managed worker omits Orchestrator, `--workflow-plan` flag. Hosts that render generic contributions (Pi Desktop) get one current-mode control bound to the same cycle through `/workflow-cycle`.
 - **Review Mode** — an independent reviewer agent that runs **after** Plan Mode finishes (sequential — never in parallel), in its own in-process session. It audits the plan, appends its findings and required revisions as a `## Reviewer Revisions` section, streams its work into the main transcript, and hands the result to the configured presenter (`/handoff`: Plannotator, or the workflow's native questionnaire). If Plannotator is unavailable or answers with an error, the handoff falls back to the native questionnaire (the plan is printed into the transcript, the choices are pinned at the bottom). Off by default; see [Review Mode](#review-mode) below.
 - **Questionnaire** — 1–4 questions with headers/options, dedup freeform aliases, and an inline `↳ Your answer:` editor. Rendered as a bounded bottom-sheet overlay: a short question and the choices stay pinned, while a long question or the optional `context` body (e.g. a proposed commit message) scrolls with the wheel, `PgUp`/`PgDn` or `Ctrl+U`/`Ctrl+D`. The freeform editor takes the pane while typing.
 - **Explore (subagents)** — parallel `pi --mode json` subagents (`max 8`, concurrency 4), `session_shutdown` kill, `activeSubagents`
@@ -89,25 +89,25 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 | `/handoff continue <decision-id>` | Reopen the execution chooser for an approved plan (e.g. after cancelling it, or after a reload) |
 | `/handoff execute <decision-id> orchestrator\|build` | Stage 2 explicitly, for headless use or after cancelling the chooser. Refused before approval, or for a changed/consumed/uncertain decision |
 | `/handoff fallback` | Present a pending PLAN review in the native questionnaire now, without changing `workflow.handoff`. The escape when the in-app review tab is blank or unusable. An approved plan uses `/handoff continue` instead |
-| `/commit` | Commit staged changes with an AI-summarized message (`-a`: stage tracked changes first). Confirmation-gated; the confirmation arms the commit exemption for that run. Refused in an Orchestrator child: the parent owns git history |
+| `/commit` | Commit staged changes with an AI-summarized message (`-a`: stage tracked changes first). Confirmation-gated; the confirmation arms the commit exemption for that run. Refused in an Orchestrator child and during a bound Director run: the owning host/operator owns git history |
 | `/commit-policy [never\|ask\|allow] [global\|project]` | View or set the commit policy (default `never`: the agent cannot `git add`/`commit`/`push` — you commit, or use `/commit`) |
 | `/write-policy [allow\|ask\|never] [global\|project]` | View or set the write permission for Default mode (default `allow`: the agent writes freely; `ask` prompts per write; `never` blocks writes — see [Write permission](#write-permission)) |
 | `/folder-policy [repo\|cwd\|parent\|any] [global\|project]` | Shared folder scope for read, write **and** commit (default `repo`: nearest `.git` root, fallback cwd). `outside ask\|block`, `grant project\|global`, `templates allow\|block`, `sensitive`, `exclude [add\|revoke\|list] <glob> [--global\|--project]` |
 | `/read-policy [status\|allow <path>\|revoke <path>\|shell paths\|strict] [global\|project]` | Read grants, shell analysis mode and the shared folder scope. Sensitive files are always blocked |
 | `/permissions [explain] <command>` | Explain a shell command's verdict without running it: each segment's class, the Plan/Review/Explorer answer and whether the write policy would treat it as a write |
-| `/shell-guard [status]` | Show the effective shell deadlines, their settings source, and this request's failure budget. `/shell-guard limits <default-seconds> <max-seconds> [global\|project]` sets them; `/shell-guard reset` clears a tripped request while idle |
+| `/shell-guard [status]` | Show the effective shell deadlines, their settings source, this request's failure budget, and every outstanding cleanup hazard with its id, trigger, age, scope, affected call and next action. `/shell-guard reconcile <id>` retires ONE exact hazard behind an interactive operator confirmation (independent verification required first). `/shell-guard limits <default-seconds> <max-seconds> [global\|project]` sets them; `/shell-guard reset` clears a tripped request while idle (never a hazard) |
 | `/default` | Switch to Default mode (no workflow gating, full access) |
-| `/workflow-cycle` | Cycle the workflow mode (Default → Plan → Orchestrator → Build); the host-bound equivalent of `Tab`/`Ctrl+Alt+P` |
+| `/workflow-cycle` | Cycle the workflow mode (Terminal: Default → Director → Plan → Orchestrator → Build; Desktop: Default → Plan → Orchestrator → Build); the host-bound equivalent of `Tab`/`Ctrl+Alt+P` |
 | `/orchestrator` | Enter Orchestrator mode (bare). Entering the mode launches nothing |
 | `/orchestrator start [path]` | Record the approved plan and send the start kickoff; the model then calls `orchestrator_start` with the rows. Replaces a completed or cancelled (or fully settled) run when no child is live; an active run must be stopped or retried first. Bare start uses the current/last plan and otherwise refuses with `/orchestrator start <path>` |
 | `/orchestrator status` | Report the bound run, row progress, the live child and the next row |
 | `/orchestrator inspect [rowRef]` | Show one run row: root, instruction, last report and child detail |
-| `/orchestrator pause` | Pause the in-process Build child (warm session kept) |
-| `/orchestrator resume` | Continue the warm child: a **paused** invocation resumes in the same round; a **report-ready** (`reported`) child starts a new work round on the SAME session through the same admission as `orchestrator_continue`; with no retained child it explicitly falls back to a **fresh** child through the capped retry admission. Never revives a completed or cancelled run |
+| `/orchestrator pause` | Pause the **run at the parent**: fence all advancement (dispatch, continuation, acceptance, commits, automatic wakes), record the durable user pause, park outstanding decisions and quiesce a live Builder (a missing child still lets parent work between rows pause) |
+| `/orchestrator resume` | Resume the **run at the parent** through one shared decision table: the exact suspended warm invocation resumes in place (no new round, session/TODOs/evidence/budget preserved), a matching boundary report/failure is reconciled and delivered to the parent once for review, pending parent work is restored, or a reopened run uses a fresh capped retry. Never clears an unrelated row hold, preserves the pause on refusal, and never revives a completed or cancelled run |
 | `/orchestrator abort` | Abort the in-process Build child and leave the row retryable |
 | `/orchestrator retry [rowRef]` | Start an explicitly **fresh** child for the named row (or the current/next row) with its stored instruction; a retained report-ready child is released first. A completed or cancelled run is not revivable (use `/orchestrator start`) |
 | `/orchestrator stop` | Stop the run: dispose the child and cancel the run record. The escape when the rows can no longer settle |
-| `/orchestrator say <text>` | Deliver a message to the running or paused child |
+| `/orchestrator say <text>` | Submit a message once to the **parent Orchestrator conversation** (never directly to a Builder; a payload is never interpreted as another slash command) |
 | `/orchestrator view [child\|parent\|auto]` | Show or set which session the pinned panel and footer follow. `auto` follows a current owned child (including a retained report) and returns to the effective parent scope when it is released, disposed, absent or detached by a rewind; `child` falls back to that parent scope while no child is eligible; `parent` stays pinned |
 | `/orchestrator help [verb]` | Print the verb list, or the usage and guards for one verb |
 | `/prompt-refine-companion` | Internal grant-only bootstrap a `composer-transform` host invokes for prompt refinement; not a normal user command |
@@ -115,6 +115,186 @@ Manage it with `pi list`, `pi update --extensions`, `pi remove npm:@dieulc/workf
 `/review status` and `/review mode status` answer different questions: the first reports the current round, the second reports configuration. The first token is a verb only on an exact match, so a plan file whose name is exactly `status`, `mode`, `prompt`, `pause`, `resume`, `abort`, `say` or `help` is shadowed by that verb — spell the path or rename the file (`/review help` prints the same caveat).
 
 Mode commands (`/plan`, `/build`, `/default`) and the `Tab` / `Ctrl+Alt+P` shortcuts are refused while a **reviewer round or review-owned handoff** owns the turn — `running`, `paused`, or a handoff produced by `/review`/Review Mode, or applying one (Tab still completes a visible suggestion list); see [Controlling a running review](#controlling-a-running-review). A **plain plan handoff** (Review Mode off) does not lock modes or prompts: switching or typing a new prompt supersedes it, and the plan file stays on disk.
+
+## Session worktree (default on)
+
+`workflow.worktree.enabled` (default `true`) makes the reviewer and each Build
+child a real persisted Pi session: own file under
+`<agentDir>/worktrees/<rootId>/sessions`, `parentSession` header, immutable
+`worktree-node` identity, and a durable node record. The two shipped loops keep
+their exact semantics; only the session substrate, lineage and visibility
+change.
+
+- `/worktree` opens a live read-only overlay (pause/resume/abort/steer for the
+  direct child and nested rows; `e` opens the selected row's detail pane);
+  `/worktree status` prints the full/active-path status, `/worktree tree` the
+  full tree and `/worktree show <nodeId>` one node. The pinned
+  `workflow-worktree` widget is the compact surface with a per-node progress
+  bar and an active-node marker. Ancestors are read-only; accept/close stays
+  with the direct parent's existing domain tools.
+- Child sessions are **not** listed by `/resume` (dedicated store dir), which is
+  what prevents a second writer. After a run, open the printed file with
+  `pi --session <path>` if needed.
+- Rollback: set `workflow.worktree.enabled=false`; reviewer and Build children
+  return to the legacy in-memory path and no store record is written. Director
+  planner/orchestrator children still persist their session file for reports.
+  A prepare failure degrades the reviewer/Build child with one warning rather
+  than refusing the work.
+- There is no cap or pruning: one node plus one full child session file is kept
+  per reviewer round and per Build attempt for the session. Delete
+  `<agentDir>/worktrees/<rootId>/` to reclaim it.
+- See [docs/session-worktree.md](../../../docs/session-worktree.md) for the
+  store, identity entry, lifecycle and the deferred Director-era surface.
+
+### Director nested custody (2026-12-09)
+
+A retained Orchestrator is a SECOND Workflow factory call with its own closure.
+The parent must never inspect its own `orchestratorRun` to decide whether that
+child is still waiting: a host-owned leased port exposes the child's native run
+id/phase/pending work, and an intermediate turn that owns a live Build child is
+a recorded wait (never `no_report`).
+
+The lease carrying that projection also carries the child's cleanup, so a
+second module evaluation of the same file (for example a Windows junction plus
+its real path) cannot split the handshake into two registries. A missing or
+mismatched projection is a typed `tracking_lost` failure, never `no_report`, and
+a persisted `waitingFor` string is never treated as liveness.
+
+Every terminal path goes through one scoped `releaseDirectorCustody`: abort and
+await the coordinator settle, claim the lease's cleanup (retained across a
+failed drain, never destructively taken), await owned subprocess `close`/`exit`
+(bounded), then dispose leaf→parent. The durable `custodyBlocker` is the only
+record: `releasing`/`unconfirmed` fence dispatch, root mutation and Git
+preflight, and acceptance until resolved; a verified drain or an operator
+confirmation resolves it to a non-blocking `released`. A missing claim for a
+coordinator that owns nested work is not a release, and the evidence-free abort
+clear is gone. A run closed with UNDONE work is terminal `incomplete`;
+`director_retry` refuses it rather than re-opening it in place.
+
+Exact-plan recovery reuses `director_retry` with
+`{ role: 'orchestrator', preservePlan: true }`: a `failed`/`interrupted`
+milestone that already reached an Orchestrator is never silently restarted as a
+Planner. It rechecks custody, the Orchestrator budget, the unchanged roadmap,
+the canonical plan bytes and the original frozen HEAD/index baseline. A row
+missing exact plan/baseline provenance refuses with `legacy_provenance_missing`;
+a same-run Planner retry that produces a NEW plan is a first admission and
+captures fresh provenance. Admission binds exact plan/roadmap SHA-256 identities
+and a frozen HEAD + logical-index baseline, and acceptance refuses drift without
+touching Git.
+
+## Director (experimental)
+
+Director is a **root-session** mode for a human-approved roadmap. `/director`
+enters the visible Director mode in its **authoring phase**: the badge says
+`🎬 director`, the Director role model applies, and the tool/shell/write
+authority is Plan's (only `.pi/plans/` writes, verification-only shell,
+read-only TODOs). The Plan↔Review loop is reused verbatim and the session stays
+in Director mode. **One roadmap approval starts the run in the same session —
+there is no Orchestrator/Direct Build execution chooser.** After approval the
+run dispatches a Planner (depth 1, Plan mode) and an Orchestrator (depth 1,
+Orchestrator mode) per milestone. Once a run is bound, it keeps only bounded
+read-only inspection and the registered `director_*` controls; model-driven
+shell, file writes, Explorer and unmanaged third-party tools are denied.
+Leaving Director is refused while the run is `running`/`paused` or a child
+owns custody. `/role` and `/profile` show Director before Planner. The
+Director is not a child session: the human's session is the root, and worktree
+depth is capped at 2. `/commit` is unavailable during a bound run;
+accepted-row auto-commit stays Orchestrator-only. A nested Orchestrator never touches Git. The deferred
+`DirectorCommitRequest` bridge is **inactive**: `director_accept` records
+verified completion and does not stage or commit, and a legacy request payload
+is ignored with a bounded typed note.
+
+**Short admission.** `director_dispatch`, `director_approve`, `director_answer`
+and `director_feedback` return after the turn is ADMITTED, not after the child
+finishes: a multi-row nested run can outlast any fixed blocking wait. The
+durable run record stores the attempt/turn identity first, then one bounded
+parent wake delivers the recorded decision. Do not poll; a wake names the exact
+next action. A child that is waiting on its own Build work is a valid wait, not
+a lost report. Settlement is fenced by attempt + turn: a stale, foreign,
+duplicate, legacy (v1) or unsupported-version record never becomes progress.
+
+**Execution authority.** `director_approve` requires the Reviewer's recorded
+`approved` (or an explicitly recorded `off`) verdict for the exact plan hash;
+a rejected, failed, missing or stale review is non-executable, including in
+roadmap-gate mode. A read-only Git preflight refuses an unborn repository, a
+conflicted index or a protected staged path BEFORE an attempt is spent. A
+deferred commit batch is reconciled into one candidate per repository/baseline
+and validated with the same sensitive/folder policy as ordinary accepted-row
+commits; a refusal stages nothing.
+
+**Failure classes are different.** A provider/billing error (for example an
+HTTP 402 from the account) is an account/configuration problem, not a Workflow
+runtime defect: fix the provider or balance and retry. A shell-policy refusal,
+folder/sensitive-path block, role restriction or shell quarantine is a policy
+decision; do not work around it by editing settings or adding exemptions. A
+runtime `no_report` / `unsupported_protocol_version` / `stale_settlement` is a
+Workflow defect state and is reported with a typed code and a diagnostic.
+
+**Interaction bounds and recovery.** Director has no per-milestone cap on
+Planner/Orchestrator launches, question batches, warm feedback rounds or exact
+artifact audits; those counters are observations. `maxMilestones` remains, and
+the nested Review/Orchestrator budgets are unchanged
+(`workflow.reviewMode.maxRevisions` and
+`workflow.orchestrator.maxAttemptsPerRow`).
+
+**No wall-clock attempt deadline.** A child turn is bounded by *activity*, not by
+a total budget. `workflow.director.stallTimeoutMs` (default 20 minutes,
+60000–7200000) is the silence window; the effective window is raised to the
+session's shell cap plus 60 s, so a legitimate long command never looks like a
+stall. A paused child does not accumulate stall time. `plannerTimeoutMs` and
+`orchestratorTimeoutMs` are inert in existing files.
+
+**Stall recovery is bounded.** When a retained child has no forward motion (no
+direct event and no depth≥1 node in `starting`/`running`/`settling`), the runtime
+fails the row, drains custody, and retries **once** in the same row only when the
+attempt left accepted nested work and the row is still the first unresolved row.
+Any refusal, no progress, a second stall, or an unverified custody release stops
+and delivers exactly one wake naming `/director retry`; nothing is accepted
+automatically. A report written between a pause and a resume is drained before a
+new turn token is minted, so a current settlement is never lost as
+`stale_attempt`.
+
+**Typed failures still stop automatic repetition.** A typed launch/settlement
+failure or an unchanged unresolved plan after feedback stops automatic
+repetition: no wake, no re-audit, one notification and a `director_status`
+blocker. The model is refused until the operator
+runs `/director retry`, `/director review` (roadmap) or
+`/director delegate-review <ref>` (child); a retry resets the row once but never
+launches or accepts.
+The stop is memory-only, so a reload keeps the failed/interrupted status or
+verdict but never resumes a child. The six removed settings keys are inert in
+existing files. See [Director mode](../../docs/director.md).
+
+**Review routing.** `/director review` reviews the Director
+roadmap/high-level plan through the normal writable review flow. The Reviewer
+Revisions are appended to the roadmap and the Director may revise the roadmap
+body; child plans are never reviewed by this verb. Any completed review appends
+a Reviewer Revisions section and changes `planHash`, so a bound run then returns
+`roadmap_changed` and requires a fresh session; the approved
+`roadmapHash`/`roadmapArtifact` are never rewritten. Child-plan reviews are
+delegated with `director_delegate_review` / `/director delegate-review <ref>`:
+the retained Planner child runs its own `/review` (the Planner→Reviewer flow)
+and its next `plan_ready` report records the result. The child's automatic
+`agent_end` handoff is unchanged.
+
+**Retained children are not live.** Only a `starting`/`running` child blocks
+`/director review`, `/director delegate-review`, `/director retry` or a dispatch. A settled child retained in
+`plan_ready`, `run_end`, `question_pending` or `paused` is not live, so the
+operator's documented recovery verb is admitted instead of refusing with
+`live_child`.
+
+**Honest blocked state.** A durable `failed`/`interrupted` row with no live
+child is shown as `blocked` (footer, `/director status`, `director_status` and
+the worktree summary) with the exact operator verb, without any write; the
+incident's restored `phase: "running"` record therefore reads as blocked after
+a reload. `failMilestone` clears `waitingFor` and `openQuestion`, so a failed row
+never claims a live wait. See [Director mode](../../docs/director.md).
+
+**M19 execution integrity.** A bound Director is a host-coordinated surface: only bounded read-only inspection and the registered Director controls are active, and model-driven shell, file writes, Explorer and unclassified third-party tools are denied in every bound phase. Planner handoffs may carry a versioned acceptance manifest bound to exact reviewed plan bytes, roster text, checks and dependencies; tampered or missing coverage is refused before a Builder launch or row acceptance. Late exact failed reports reconcile idempotently on both engines, question answers leave a durable answered tombstone, and a clean zero-call `length` stop allows one bounded same-owner continuation before pausing. Linked recovery preserves the full original obligation roster with explicit verification-only rows. Builder TODO updates validate the whole transaction before changing the list; a malformed/omitted snapshot is refused while a validated empty array clears. Identical in-flight Director calls coalesce into the original admission; changed instructions return `duplicate_conflict`. Unchanged wait samples update display only, not durable authority. Full evidence and remaining limits: [M19 verification](docs/verification-2026-12-28-m19-recovery-audit.md).
+
+**Recursive pause/resume.** `/director pause` is the Director-wide pause: it suspends every active owned session at every managed level (Planner→Reviewer, Orchestrator→Builder) bottom-up and keeps each warm; `/director resume` releases the Director-wide scope first, then one independent pause (`/director resume <node-id>` for an ambiguous set). A pause anchored at a child (the overlay's `p` on that row) suspends only that child and its running descendants, never the root; resume restores exactly the sessions that scope suspended. A cooperative stop is bounded: `pausing` names the blocking tools and resume is refused until the stop is proved. ESC in the Director root composer requests the same Director-wide pause and is advertised in the composer border. `/worktree` exercises the same capability matrix (`p` root-wide / child subtree / leaf, `r` anchored, `a` whole-run on the direct child or child-scoped on a nested row, `s` owner-routed via `control.deliver`), and the pinned compact view keeps the root, this instance's current direct child, the non-root view row when the runtime tree is empty, and only live nested rows while excluding history. **No automatic wake after the pause fence**; a send already handed to Pi before it cannot be recalled, but the mutation fence stops that turn from advancing held work.
+
+See [Director mode](../../docs/director.md).
 
 ## Orchestrator (experimental)
 
@@ -129,8 +309,10 @@ short Plan → Review → Build work keeps its current behavior.
 - **A wait is a hold, not a disposition.** `orchestrator_hold` puts one open row
   on a durable, nonterminal hold (custody, host precondition or prerequisite).
   It creates no attempt, discards no report and spends no round. Recheck it with
-  `orchestrator_resume_row` (or `/orchestrator resume`); a still-live blocker
-  stays held. Never close a waiting row with `orchestrator_skip`.
+  `orchestrator_resume_row` with the exact `expectedHoldId` and row revision; a
+  still-live blocker stays held. Bare `/orchestrator resume` and
+  `orchestrator_resume` never clear even a sole unrelated hold; a still-live
+  blocker stays held. Never close a waiting row with `orchestrator_skip`.
 - **A stop is proved, not assumed.** `/orchestrator stop` persists a
   `stopIntent`, tears the child down, and only records `cancelled` plus a stop
   receipt when the recheck proves the same intent (`no_child`/`drained`). On
@@ -155,15 +337,16 @@ short Plan → Review → Build work keeps its current behavior.
 - **Mode entry is not execution.** Tab or `/orchestrator` enters the mode;
   nothing runs until the user approves a plan (or explicitly agrees the
   standalone steps) and picks an execution destination.
-- **Ownership is execution-phase based, not record based.** A run owns the
-  interactive turn only while a child is `starting|running|paused|settling|
-  reported` (a report-ready child is retained warm), or while the run phase is
-  `running` between rows. A record in `idle`, `interrupted`, `paused`,
-  `completed` or `cancelled` with no owned child never blocks a prompt — in
-  Orchestrator or any other mode — so the parent can answer between children.
-  While a child is live, prose still reaches it (steering), a paused child
-  queues the note, and a report-ready child refuses prose until the explicit
-  continue/retry/accept decision.
+- **One root session owns the conversation.** The user talks to the parent
+  Orchestrator. Every ordinary prompt, question, correction, steering,
+  follow-up, attachment or RPC reaches the parent model exactly once through
+  the SDK, in Parent, Child and Auto views, regardless of whether the Builder
+  is starting, running, paused, settling, reported, released or between rows.
+  No user prose is forwarded to, queued for or refused on behalf of a Builder,
+  and no synthetic `you → child` echo is written. Only the parent's deliberate
+  `orchestrator_steer` tool may send a bounded task-specific instruction
+  downstream (running: one prompt; paused/between rows: retained at the parent
+  in order, deduplicated, applied once after resume/dispatch).
 - **A settled run completes itself.** When every run row is `completed` or
   `cancelled` and no child is live, the run phase moves to `completed` — from a
   TODO write, a child settle, or a session restore. A recorded failure or abort
@@ -260,6 +443,18 @@ short Plan → Review → Build work keeps its current behavior.
   fenced path without rewriting the recorded report. Dispatch and continue are
   short admissions: they return as soon as the child accepts the prompt, so the
   parent must end its turn rather than poll `orchestrator_status`.
+- **Human pause/resume is a parent-run transition.** `/orchestrator pause`, Esc,
+  host and overlay controls route through one parent operation that records a
+  durable `userPause` on the run before any await (separate from row holds,
+  attempt-cap pauses, interruption and stop). While paused, dispatch,
+  continuation, acceptance, commits and automatic wakes are fenced; status,
+  dialogue and explicit recovery controls stay available. Releasing a user pause
+  requires the current explicit user request: `/orchestrator resume` (direct)
+  or `orchestrator_resume` (parent tool, exact run/pause identity). A refusal
+  keeps the pause and any pending parent instruction. A boundary report is
+  reconciled and delivered to the parent once before any new round; resume
+  alone never spends a repair round. A reopened run with no live controller
+  uses a fresh capped retry and never promises surviving in-memory TODOs.
 - **Reload is a lost child.** `restoreOrchestratorRun` restores the record; a
   `running` phase becomes `interrupted` and the footer says so. Old journals,
   frozen snapshots and run directories are never read or migrated.
@@ -291,7 +486,8 @@ and an invalid value is ignored with a diagnostic.
 | `maxAttemptsPerRow` | 5 | 1–100 | TOTAL started work rounds per row, including the initial dispatch; fresh retry and continue share it. At the cap the route refuses with `attempt_cap` and the run pauses for a user decision. |
 | `continueGraceMs` | 900000 | 1–900000 | Warm retention window for a `reported` child before `orchestrator_continue` must go fresh. |
 | `maxInstructionChars` | 8000 | 1–1000000 | **Advisory warning only**: it adds diagnostic text to the tool result and never refuses, slices or clamps delivery. |
-| `childTimeoutMs` | 2700000 | 1–3600000 | One Build child turn. |
+| `stallTimeoutMs` | 1200000 | 60000–7200000 | Silence window for one Build turn. It is **not** a total-turn budget: every child event renews it, and it is raised to the session's effective shell cap plus 60 s. A turn with no event for the window is aborted and reported as `stalled`. |
+| `childTimeoutMs` | inert | — | Former total-turn budget. The key is still accepted so an existing settings file round-trips, but no path enforces it; use `stallTimeoutMs`. |
 | `gitTimeoutMs` | 60000 | 1–3600000 | One `git` invocation in the workspace resolver. |
 
 The only prompt-size gate is kickoff assembly: 12,000 characters counting the
@@ -333,8 +529,11 @@ both repos (`fixtures/two-extension-contract.json`).
 
 Orchestrator no longer requests a Desktop related session or a new tab. The
 `related-session` contribution kind and `session-host.ts` remain as the generic
-host contract for other features; Workflow's own use of them is gone. Pi Desktop
-may still show the Orchestrator status/actions rows published here.
+host contract for other features; Workflow's own use of them is gone. The two
+shipped loops now use the in-process, durable **session worktree**
+(`worktree-*.ts`, opt-in `workflow.worktree.enabled`); the host contract remains
+the future visible-session promotion seam. Pi Desktop may still show the
+Orchestrator status/actions rows published here.
 
 #### Action groups, the mode menu and inline controls
 
@@ -389,10 +588,11 @@ rows it already understands.
   never the retired hyphenated spellings.
 - **One child status surface.** No `orchestrator-child` status row is published;
   the `workflow-orchestrator` setStatus line already carries the child
-  telemetry. The child action set is the TODO view toggle plus `Pause child` /
-  `Resume child` / `Abort child` in `run-controls` (the `orchestrator` command
-  uses the verb grammar: `{ name: "orchestrator", args: "pause" }`, and Review
-  uses `{ name: "review", args: "pause" }`).
+  telemetry. The run control set is the TODO view toggle plus `Pause run` /
+  `Resume run` (parent capabilities, available without a live child too) and
+  `Abort child` in `run-controls` (the `orchestrator` command uses the verb
+  grammar: `{ name: "orchestrator", args: "pause" }`, and Review uses
+  `{ name: "review", args: "pause" }`).
 - **Working-message ownership.** On a generic-contribution Desktop host the
   extension writes `setWorkingMessage` only while it owns the turn. The line is
   the live child hint surface (pause/abort hints and the paused/settling
@@ -417,7 +617,7 @@ rows it already understands.
 
 #### Contribution compatibility
 
-| Capability | 0.17.5 (previous npm release) | 0.14.0 milestone | 0.21.0 (this release; additions since 0.17.5) |
+| Capability | 0.21.0 (previous npm release) | 0.14.0 milestone | 0.22.0 (this release; additions since 0.21.0) |
 | --- | --- | --- | --- |
 | `action.group` / `placement` | absent; extra fields are ignored | absent | published (`inline` + `menu`) |
 | `kind: "mode-choice"` / slot | absent; older host drops the unknown kind | absent | published; four choices, same-owner `actionRef` |
@@ -425,7 +625,7 @@ rows it already understands.
 | Review controls | standalone action/status only | `/review pause\|resume\|abort` status hints | inline Pause/Resume + Abort group |
 | Child status | `orchestrator-child` status row | same | removed; `workflow-orchestrator` line only |
 
-This package is **0.21.0**; the previous npm release was **0.17.5**.
+This package is **0.22.0**; the previous npm release was **0.21.0**.
 The intervening changelog versions are development milestones, not separate
 published artifacts. Hosts supporting groups and mode choices consume these
 additions additively; older hosts keep supported rows. Publishing Workflow does
@@ -488,7 +688,7 @@ verdicts.
   mutable TODO row list and its persistence, the model-driven dispatch
   lifecycle (short admission → child runs → settle report → **retained
   report-ready child** → continue or release → next row), the seven parent
-  tools (`orchestrator_start|dispatch|continue|status|retry|abort|accept`),
+  tools (`orchestrator_start|dispatch|continue|status|resume|steer|retry|abort|accept|release|skip|hold|resume_row|recover`),
   the child lifecycle controller, the transcript entries, the operator commands
   (`/orchestrator start|status|inspect|pause|resume|abort|retry|stop|say|view|
   help`), and the neutral execution chooser.
@@ -603,13 +803,15 @@ One row targets one repository root. The model declares the roots it needs:
 
 The guard exists because of the 2026-11-20 `erp-atom` incident: two valid but **empty** `python - <<'EOF'` probes with no `timeout` waited 52m27s and 21m56s before the user aborted them. Pi's Bash tool has no default timeout; the model's `timeout` argument is optional. Prompt advice cannot make that finite, so the guard enforces it at the tool boundary.
 
-- **Every shell surface gets a finite deadline.** The model's omitted `timeout` becomes 120 s; an explicit value is capped at 900 s. Both are user-owned under `workflow.shellGuard` and deliberately finite: no `0`, `off` or `unlimited` escape. A model cannot widen them or edit the settings file.
-- **What it covers.** Main `bash` and `powershell`, explorer children (the parent's effective limits are carried in `PI_SHELL_GUARD_LIMITS` and can only narrow the child's own settings) and the isolated reviewer's `review_bash`. Role, folder, read, write and commit policies still run first and keep their own refusal reasons. Human questionnaire/permission waits are not shell execution and are never timed out.
+- **Every shell surface gets a finite deadline.** The model's omitted `timeout` becomes 120 s; an explicit value is capped at 900 s (up to the 3600 s hard cap by deliberate user configuration). Both are user-owned under `workflow.shellGuard` and deliberately finite: no `0`, `off` or `unlimited` escape. A model cannot widen them or edit the settings file. Inherited parent limits can only narrow a child.
+- **What it covers.** Main `bash` and `powershell`, explorer children (the parent's effective limits are carried in `PI_SHELL_GUARD_LIMITS` and can only narrow the child's own settings) and the isolated reviewer's `review_bash`. Reviewer and Explorer share the same recovery policy primitives and inherited restriction facts; a timeout in one diagnostic does not abort independent permitted inspection. Role, folder, read, write and commit policies still run first and keep their own refusal reasons. Human questionnaire/permission waits are not shell execution and are never timed out.
 - **Empty probes are refused before launch.** Only a direct Python-family stdin script (`python - <<'EOF'`, including `python3`/`py` and a `.exe` path) with a provably empty body and a simple delimiter is blocked. Non-empty scripts, `-c`/`-m`, script files, quoted `<<`, `<<-`, multiple heredocs and missing terminators keep the finite deadline instead. The refusal says “empty interpreter probe”, never “malformed Bash”.
-- **Bounded recovery is nonfatal.** A first qualifying failure (native deadline, empty-probe refusal, invalid timeout value) returns the partial output/error with guidance and allows **one changed approach**. Repeating the same command, or any second qualifying failure in the same execution, **quarantines shell for that execution**; it does not abort the run. Further shell calls are refused, while non-shell tools (`read`, `grep`, `find`, `ls`, `edit`, `write`, LSP diagnostics) remain available. Nothing is replayed automatically, and a timeout never rolls back side effects.
-- **Quarantine survives boundaries.** It is not cleared by `agent_end`, compaction, an automatic continuation, a child replacement, a reload or a tree rewind. A required shell check that cannot run leaves its row/run **blocked/unverified**, never green. Only a genuine user prompt or an explicit `/shell-guard reset` starts a new shell budget; the model cannot reset it.
-- **Request scope.** The budget resets on a genuinely new idle user prompt, a new/resumed session, a rewind, or `/shell-guard reset` (including while a quarantined execution is active). A steer, follow-up, extension-authored message, native retry or compaction does not re-arm a tripped request.
-- **Honest output.** A native timeout keeps the partial output and names the deadline. `/shell-guard status` shows the effective limits, their source, inherited status and the current quarantine; audit entries record the reason, tool, call id, deadline and failure count — never raw command text or output.
+- **Structured facts, truthful outcomes.** Each invocation finalizes exactly once with a discriminated outcome (`success`, `non-zero-exit`, `timeout`, `invalid-arguments`, `empty-probe`, `permission-denied`, `user-cancelled`, `executor-unavailable`, `unknown`), cleanup state (`not-launched`, `confirmed`, `unconfirmed`, `unknown`) and partial-effects state. Authoritative structured exit status wins over printed timeout text. A native deadline settled through the native result path records confirmed process-tree cancellation/child close; missing/end-only events, cancellation and unknown outcomes record unknown/unconfirmed rather than claiming success. Audit entries carry bounded digests/facts, never raw commands, secrets or output.
+- **Operation-scoped recovery (no global two-strike latch).** Invalid timeouts and empty probes refuse only that invocation. Timeouts are tracked per stable operation identity (workspace + tool family + semantic command identity, or bound plan identity + obligation id for declared checks) with at most two justified recovery suggestions on the unchanged operation: `min(ceil(previous * 2.5), effectiveMax)` (for example 120 → 300 → 750 s). No escalation exists at the effective maximum. Repeated unchanged operations exhaust recovery for that operation only; unrelated shell commands remain available. Whitespace, log filenames and unique invocation/attempt IDs do not manufacture a new operation or renewal; an observed relevant input repair may reopen within bounded cycle controls. Timeout escalation is advisory and never implies idempotency, permissions or a passing receipt.
+- **Cleanup hazards are independent restrictions.** Unknown/unconfirmed cleanup restricts conflicting (mutating) operations on the affected workspace until independently reconciled; independent read-only diagnostics and permitted non-shell work remain allowed. Explicit authorization, inherited restrictions, no-shell row contracts (`shellQuarantine`) and parent limits are never weakened by recovery or reset.
+- **Persistence and provenance.** Recovery state and versioned (`shellGuardState` v2) restrictions persist under the workspace-scoped workflow entry; foreign/malformed records are ignored. Restriction provenance (`authorization`, `inherited-authorization`, `executor-health`, `unconfirmed-cleanup`, `legacy-unknown`) is separate from operation history. Old `shellQuarantine` records lacking provenance remain restricted; a positively identified old two-strike reliability latch is migrated only after cleanup reconciliation. A new idle prompt, steer, follow-up, automatic continuation, compaction, warm repair, reload or `/shell-guard reset` cannot erase unresolved hazards or inherited permissions. `reset` clears only eligible recovery history when idle/authorized.
+- **Honest status.** `/shell-guard status` reports effective limits and source/inherited state, recorded/exhausted operations, cleanup states and active restriction provenances separately — never the obsolete request-wide two-strike count. A required shell check that timed out/refused/unknown never yields a passing receipt; possible workspace mutation on timeout conservatively invalidates affected prior evidence.
+- **Command syntax.** `/shell-guard status`, `/shell-guard reconcile <id>` (operator-only, interactive confirmation; retires exactly one hazard and never mints a second execution fact), `/shell-guard limits <default> <max> [global|project]`, `/shell-guard reset` remain available.
 
 ## Build completion and reload
 
@@ -620,14 +822,13 @@ ordinary bash command the model runs; its real output is the evidence.
 
 - `/build` switches to Build mode. The pause/resume/stop execution verbs were
   removed with the execution engine; an Orchestrator child is paused or aborted
-  with its own controls, and a shell quarantine with `/shell-guard reset`.
+  with its own controls, and a timeouts-paused request with `/shell-guard reset`.
 - A reload never resumes a run. The stored `OrchestratorRun` restores; a
   `running` phase becomes `interrupted`, the footer says so, and
   `/orchestrator retry` starts a fresh child. Old frozen/journal entries are
   ignored, not migrated: restart from the approved plan.
-- A persisted shell quarantine is re-adopted on reload under the `workflow`
-  entry's `shellQuarantine` key, so the guard's guarantee survives the session
-  boundary without an execution state.
+- The shell timeout budget is in-memory only: a reload or a new user prompt
+  starts it clean. No shell state is persisted in the `workflow` entry.
 
 ## Model Profiles
 
@@ -672,7 +873,10 @@ change to the applied model so every surface names what actually runs. A
 
 Each activation appends **exactly one** display-only `workflow-model-switch`
 entry per owner: `{scope, role, from, to, ok, changed, at}` plus `error` or
-`reason` when applicable. `role` mirrors `scope` for older readers, and the
+`reason` when applicable. Director-tree entries additionally carry `outcome`
+(`applied`, `unchanged`, `pending`, `finishing` or `refused`), `revision`,
+`ownerRole`, optional `ownerSessionId`, `requested` and `applied` so a
+consolidated notice never claims an unverified switch. `role` mirrors `scope` for older readers, and the
 entry has a Desktop timeline renderer. **The entry writer never notifies.**
 Each activation, role, delete and editor command emits **exactly one** info
 notice, and it is emitted after every durable entry has been written: the
@@ -699,6 +903,35 @@ child emits only its own `scope: "child"` entry — no parent, reviewer or
 builder-child entry, and no default-model-skip entry — and has no channel back
 to the parent's settings or transcript. The parent alone decides the profile
 and model with which **new** children launch.
+
+**Director tree selection.** A Director root owns one bounded selection
+snapshot (profile choice, effective provider/model/thinking per role, optional
+tree-wide override, monotonic revision). It is resolved from the same base
+roles, profile overlay and override for fresh launch, preview, live change and
+recovery, and is distributed to the retained Planner/Orchestrator through
+its owner lease; that owner pushes it to its own Builder or Reviewer via its
+controller. Each session keeps its actual role, permissions and tool policy.
+
+- Activating a profile, choosing `none`, editing/renaming/deleting the active
+  profile or retargeting its provider refreshes the tree; editing an inactive
+  profile or only changing the future default leaves the tree alone. Explicit
+  `none` survives reload even with a configured default profile.
+- `/role set` refreshes the role map (and explains when the active profile
+  masks the change); `/role use X` routes every role to X's effective model and
+  thinking; `/role use auto` clears forced routing.
+- An explicit `/model`/picker/cycle override preserves each role's thinking
+  where supported and clamps it to the chosen model; an explicit thinking
+  choice applies the level across the tree, clamped per model. SDK thinking
+  events caused by switching the model are never treated as operator intent.
+- Live changes never abort, restart or re-prompt a session. The in-flight
+  request finishes on the old model and the next eligible request (including
+  the first request after a pause/resume or inside an ongoing tool loop) uses
+  the new selection. A waiting coordinator is eligible; a settling child
+  starts its successor on the latest revision. Rapid A → B → C changes are
+  serialized by ascending revision so stale late completions cannot win.
+- Refusals (registry miss, missing auth, unsupported SDK) report the affected
+  session and retained route, keep the desired selection for later
+  reconciliation, and never write child choices to global defaults.
 
 **Picker keys**: `/profile` and `/role` are fuzzy-filterable — start typing to narrow models by `provider/id` or display name (e.g. `flash`, `open/beam`, `muse spark`) and profiles by name, marker, description or one of their models. `↑`/`↓` navigate, `Enter` selects/commits (inert when nothing matches), `Tab`/`←`/`→` switch role tabs, and `Ctrl+O` toggles scoped ↔ all while keeping the filter. `Esc` (or `Ctrl+C`) clears a non-empty filter first; a second press backs out or cancels. A completed `/profile` action closes the overlay; Esc-cancel, a failed save and the action menu's Back keep the profile list open, with its filter remembered.
 
@@ -907,7 +1140,7 @@ kickoff, no unbound-notes section in the mission, no note-to-row binding. The
 number of plan steps is the model's call (one step per row), never a heuristic
 over the file, so a long plan cannot produce a false step-count warning.
 
-**Which build runs the loop.** Workflow **0.21.0** includes the loop, whether
+**Which build runs the loop.** Workflow **0.22.0** includes the loop, whether
 loaded from npm or a checkout. A packaged Pi Desktop uses its own pinned bundle,
 so it gains the loop only after that artifact is updated. Re-pinning and Desktop
 acceptance are separate release steps, not established by publishing this package.
@@ -955,7 +1188,7 @@ Because the two agents run sequentially — Plan Mode finishes before the review
 
 Mode changes are reported by Pi's **footer status** (`⏸ plan` / `▶ build`, plus todo progress) and, on a generic-contribution host, by one published `mode` contribution: switching with **Tab** or `Ctrl+Alt+P` is silent and adds nothing to the transcript, while `/plan`, `/build` and `/default` print a single confirmation line.
 
-**Tab precedence.** While the input's suggestion list is open (commands, `@files`, `#documents`), **Tab** applies the highlighted item and leaves the mode alone. With no list open, the workflow's `tab` shortcut cycles Default → Plan → Orchestrator → Build (a managed worker omits Orchestrator). `Ctrl+Alt+P` and the registered `/workflow-cycle` command run the same guarded cycle; Pi Desktop's composer mode button invokes that command, so a click and Tab cannot drift. Mode switches are refused during a live review and while an overlay owns input. This matches Pi Desktop; it requires `tui.input.tab` to stay bound (the default is `tab`), because a disabled binding leaves nothing for the editor to accept. The one exception is a live review: mode switching is refused with a notice (see [Controlling a running review](#controlling-a-running-review)). Only the review phase adds bands, and the reviewer's stream is rendered in the review color:
+**Tab precedence.** While the input's suggestion list is open (commands, `@files`, `#documents`), **Tab** applies the highlighted item and leaves the mode alone. With no list open, the workflow's `tab` shortcut cycles modes (a managed worker omits Orchestrator): Terminal hosts cycle Default → Director → Plan → Orchestrator → Build and Desktop/non-Terminal hosts keep Default → Plan → Orchestrator → Build. `Ctrl+Alt+P` and the registered `/workflow-cycle` command run the same guarded cycle; Pi Desktop's composer mode button invokes that command, so a click and Tab cannot drift. Mode switches are refused during a live review and while an overlay owns input. This matches Pi Desktop; it requires `tui.input.tab` to stay bound (the default is `tab`), because a disabled binding leaves nothing for the editor to accept. The one exception is a live review: mode switching is refused with a notice (see [Controlling a running review](#controlling-a-running-review)). Only the review phase adds bands, and the reviewer's stream is rendered in the review color:
 
 | Entry | Color | Meaning |
 | --- | --- | --- |
@@ -1291,7 +1524,7 @@ these paths.
 | Apply | `setEditorText` with an expected-buffer check | CAS apply on the exact draft revision + idempotent receipt |
 | Old host / old extension | — | Additive fallback: text/status only, `attachmentAware: false` |
 
-**Tested versions.** This release is Workflow **0.21.0** against Pi SDK
+**Tested versions.** This release is Workflow **0.22.0** against Pi SDK
 **1.5.0**. The composer-transform handshake is verified against unmodified SDK
 1.5, and automated suites are listed under [Development](#development) and in
 W `docs/`. Pi Desktop's bundled version is independent; this release does not
@@ -1403,7 +1636,7 @@ Exclusions and sensitive files apply to commits too: `git add <sensitive|exclude
 | --- | --- |
 | `never` (default) | `git add` / `git commit` / `git push` are blocked with a policy reason that tells the model to leave changes uncommitted for review |
 | `ask` | The agent may commit; every `git commit` / `git push` pops an Allow once / Deny dialog (headless sessions fail closed). `git add` stays free — staging alone pollutes nothing |
-| `allow` | **Automatic per-step commits.** While a plan todo list is active the extension itself makes exactly **one commit per completed step** (at the `workflow_todo` completion boundary, before the model starts the next step; subject `step N: <step text>`), and the model cannot run `git add`/`commit`/`push` at all. Outside a plan (no todos) the model may commit as before. `/commit` always works |
+| `allow` | **Automatic per-step commits.** While a plan has open (pending/in-progress) steps the extension itself makes exactly **one commit per completed step** (at the `workflow_todo` completion boundary, before the model starts the next step; subject `step N: <step text>`), and the model cannot run `git add`/`commit`/`push` at all. Once every row is completed or cancelled the list no longer owns commit timing and the model may commit as before. `/commit` works outside a bound Director run |
 
 The status line always shows the active policy (`▶ build 2/5 · commits:never`), so you can see at a glance what the agent may do to history.
 
@@ -1411,7 +1644,7 @@ The status line always shows the active policy (`▶ build 2/5 · commits:never`
 
 ### `/commit` under any policy
 
-`/commit` works under `never` and `allow`-during-a-plan because it is the user's own request. The flow is multi-turn (read the staged diff → confirm the message in a questionnaire → commit), so the exemption is **armed at the user's confirmation**, not when the flow starts:
+`/commit` works under `never` and `allow`-during-a-plan because it is the user's own request, except during a bound Director run where it is refused. The flow is multi-turn (read the staged diff → confirm the message in a questionnaire → commit), so the exemption is **armed at the user's confirmation**, not when the flow starts:
 
 - `/commit` records a *pending flow* and injects its agent turn. Nothing is exempted yet.
 - When the confirmation questionnaire is answered **positively** (✅ Commit, or a custom message), the extension arms a scoped *commit authorization*. Choosing ❌ Cancel clears the flow and arms nothing.
@@ -1602,6 +1835,7 @@ Review Mode settings live under `workflow.reviewMode`:
 | `recoveryBudgetMs` | `0` | Overall time budget for the provider/fallback attempts. `0` uses the round deadline |
 | `exploreBudget` | `1` | Max `review_explore` subagents per round (cost ceiling). `0` whenever the Planner manifest already carries `explore` recon — the reviewer then verifies instead of re-exploring |
 | `timeoutMs` | `300000` | Wall-clock cap for a whole round, run included (5 minutes). `0` = unlimited (explicit opt-out); a pass then ends on `review_pass_done`, run settle, abort or error. A silent reviewer is still caught immediately by the settle race. `/review mode status` prints the value and the settings file that set it, and `/review mode timeout <seconds\|unlimited>` changes it without editing JSON |
+| `idleTimeoutMs` | `180000` | Per-pass **no-event** window (3 minutes). Every reviewer event renews it, and an in-flight tool suppresses expiry (the tool's own shell timeout is the bound), so a productive long review is never cut. `0` disables it; the round `timeoutMs` (if any) still applies. |
 | `contextChars` | `15000` | Max chars of shared Plan Mode context in the pass-1 prompt (diet default; the reviewer re-reads truncated parts with `read`/`grep`) |
 | `contextEntries` | `30` | Max pruned entries handed to the context renderer |
 | `contextToolChars` | `1000` | Max chars kept per tool-result string when pruning |
@@ -1614,13 +1848,15 @@ Review Mode settings live under `workflow.reviewMode`:
 }
 ```
 
+Provider recovery follows the **effective** roles: the parent model first, then the active profile's reviewer/planner (or the base `roles.json` role when the profile does not override it). A profile that pins every role to one provider therefore has a single-attempt chain; set `fallbackModel` explicitly to choose a cross-provider fallback. A quota/account/billing exhaustion is not retried on the same model (`providerRetries` owns same-model retries) but **does** advance to the next model, so a quota-dead provider cannot end the chain by itself.
+
 `"reviewMode": true` is accepted as shorthand for `{ "enabled": true }`. `/review mode` writes **only the patched fields**: `/review mode timeout` changes `timeoutMs` without materializing `enabled` (so it cannot silently turn automatic review on/off). `on`/`off` is made effective across scopes when the other scope would otherwise defeat it — e.g. a project `enabled: true` is also set to `false` by a plain `/review mode off` — and both settings paths are reported. `/review mode status` names any shadowed explicit `enabled` value.
 
 Handoff target settings live under `workflow.handoff` (same global/project precedence, project wins field-by-field). They apply with Review Mode on or off:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `"auto"` | `"auto"` = Plannotator when a host is detected (package in `settings.packages`, a foreign `plannotator:request` listener, or a live session), native otherwise. `"native"` = always the bottom-sheet questionnaire: no bus request, no wait, no "unavailable" warning. `"plannotator"` = always attempt, even when undetected; on timeout/error fall back to native with a warning |
+| `mode` | `"auto"` | `"auto"` = Plannotator when a host is detected (an enabled package declaration in global/trusted project settings, a responsive `plan-mode` status handshake, or a live session), native otherwise. `"native"` = always the bottom-sheet questionnaire: no bus request, no wait, no "unavailable" warning. `"plannotator"` = always attempt, even when undetected; on timeout/error fall back to native with a warning |
 | `timeoutMs` | `15000` | How long an unanswered browser handoff may wait before the native questionnaire takes over (1000–300000). Only used when an attempt is made; `native` never waits |
 
 ```json
@@ -1633,11 +1869,13 @@ Handoff target settings live under `workflow.handoff` (same global/project prece
 
 `"handoff": "native"` (a bare mode string) is accepted as shorthand for `{ "mode": "native" }`. Invalid modes and non-finite timeouts fall back to the default. `/handoff` writes this key read-modify-write, touching only the patched field so a project mode override does not shadow a global `timeoutMs`. A browser gate left over from a previous mode is cleared (never queried) when the mode is `native`. `timeoutMs` is the **bus request** wait, not a limit on how long the browser decision may take; use `/handoff fallback` (or `/review abort`) to convert an unanswered pending handoff to the native questionnaire.
 
+Detection reads both global and trusted project settings as well as `pi.getSettings()`. Package declarations are configuration hints, not proof of a loaded host; a bounded, single-flight `plannotator:request` `plan-mode`/`status` handshake confirms a responsive host and is retried within its short deadline when the context is not ready yet. Native mode never probes. Browser approval keeps the pending plan path and verifies supplied or `savedPath` content against the reviewed hash (including PLannotator's exact feedback suffix). Reload recovery uses the same verification and fails closed when the snapshot or its identity is unavailable.
+
 Commit Policy settings live under `workflow.commitPolicy` (same global/project precedence, project wins field-by-field):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `mode` | `"never"` | `"never"` = gate blocks `git add`/`commit`/`push`; `"ask"` = each `git commit`/`push` asks first; `"allow"` = automatic per-step commits (extension-driven, one per completed step; the model cannot commit during a plan) |
+| `mode` | `"never"` | `"never"` = gate blocks `git add`/`commit`/`push`; `"ask"` = each `git commit`/`push` asks first; `"allow"` = automatic per-step commits (extension-driven, one per completed step; the model cannot commit while the plan has open steps) |
 
 ```json
 {
@@ -1715,9 +1953,13 @@ Shell Guard settings live under `workflow.shellGuard` (global, with a trusted pr
 
 Invalid numbers fall back to the base value and the pair is repaired so `default <= max`. There is no way to disable the deadline. Spawned explorer children inherit the parent's limits as an upper bound. See [`docs/incidents/2026-11-20-shell-probe-hangs.md`](../../../docs/incidents/2026-11-20-shell-probe-hangs.md) for the incident evidence.
 
+### Direct Build output-limit recovery
+
+The recovery latch is keyed by stable session/branch, approved plan identity, and stable row id—not by transient arm ids, TODO revisions, or response ids. A `workflow-length-recovery` entry is reserved and observed before a proposal is returned. Silent, torn, or thrown marker writes withhold the proposal. Diagnostics retain only bounded terminal metadata (raw/normalized stop, output/reasoning counts, configured/effective cap when known, context usage, tool count, row, eligibility, and proposal/observation state); prompt text, reasoning, and tool bodies are not copied into diagnostics.
+
 ## How it works
 
-See `index.ts`, `checkpoint.ts` (shadow bare-repo), `commit-policy.ts` (commit policy config, coercion, the `/commit` prompt and write — no runtime imports, unit-testable), `questionnaire-layout.ts` (pure questionnaire viewport/scroll geometry), `questionnaire-view.ts` (the bounded bottom-sheet questionnaire view), `edit-policy.ts` (write-policy config, coercion, path/command matching, the decision table, and the guided-denial helpers — no runtime imports, unit-testable), `permissions.ts` (shell-command mutation classification), `shell-programs.ts` (safe sed invocation and program grammar), `shell-wrappers.ts` (shared package-runner and launcher parsing), `shell-paths.ts` (path extraction for the shared floor), `folder-policy.ts` (the shared containment floor and sensitive-file rules), `read-policy.ts` / `read-policy-tools.ts` / `read-policy-redact.ts` (the read gate, tool classification and output redaction), `utils.ts` (safe-command gating, todo/plan extraction, plan hashing), `todo-panel.ts` (pure todo-panel state matrix, list identity, summary and row rendering), `roles.ts` (role registry, one model per role), `shell-guard.ts` (pure deadlines, the empty-probe recognizer and the request budget), `shell-guard-config.ts` (settings/provenance/inheritance and `/shell-guard` parsing), `shell-guard-runtime.ts` (the tool-lifecycle adapter), `profiles.ts` (profile registry, the model overlay and the `workflow.defaultProfile` setting — no Pi runtime needed, unit-testable), `provider-retarget.ts` (guarded, backed-up `provider` ref migration for profiles/roles — pure document rewrite plus a two-phase file apply), `picker.ts` (the fuzzy-filterable picker primitives), and the Review Mode modules: `review.ts` (config, prompt, state, transcript, child session — no runtime imports, so it is unit-testable), `review-providers.ts` (parent→reviewer provider seeding and the provider-agnostic auth preflight), `review-tools.ts` (the reviewer's tool set), `review-runtime.ts` (round orchestration), `review-ui.ts` (the main-transcript entries: line buffer, formatters, renderers), `review-handoff.ts` (pure pending-gate correlation, supersede and reload-recovery decisions), `handoff-config.ts` (the `workflow.handoff` target config, coercion/merge/read-write, presenter decision and `/handoff` completions — no runtime imports, unit-testable), `handoff-view.ts` (pure native-handoff question/choice decisions: the plan-text cap, the bottom-sheet question and the Approve/Feedback/Skip mapping — no runtime imports, unit-testable). Hot-reload via `/reload` when placed in `~/.pi/agent/extensions/workflow/` or loaded via `pi.extensions` manifest.
+See `index.ts`, `checkpoint.ts` (shadow bare-repo), `commit-policy.ts` (commit policy config, coercion, the `/commit` prompt and write — no runtime imports, unit-testable), `questionnaire-layout.ts` (pure questionnaire viewport/scroll geometry), `questionnaire-view.ts` (the bounded bottom-sheet questionnaire view), `edit-policy.ts` (write-policy config, coercion, path/command matching, the decision table, and the guided-denial helpers — no runtime imports, unit-testable), `permissions.ts` (shell-command mutation classification), `shell-programs.ts` (safe sed invocation and program grammar), `shell-wrappers.ts` (shared package-runner and launcher parsing), `shell-paths.ts` (path extraction for the shared floor), `folder-policy.ts` (the shared containment floor and sensitive-file rules), `read-policy.ts` / `read-policy-tools.ts` / `read-policy-redact.ts` (the read gate, tool classification and output redaction), `utils.ts` (safe-command gating, todo/plan extraction, plan hashing), `todo-panel.ts` (pure todo-panel state matrix, list identity, summary and row rendering), `roles.ts` (role registry, one model per role), `shell-guard.ts` (pure deadlines, the empty-probe recognizer and the request budget), `shell-exec-supervisor.ts` (per-invocation execution supervisor: binds the tool call to the backend `BashOperations` handoff with an execution-local closure and attests only what it observes — settled exit, pre-spawn refusal, or an aborted but UNPROVEN process tree; automatic confirmation stays OFF until a backend is proven), `shell-guard-config.ts` (settings/provenance/inheritance and `/shell-guard` parsing), `shell-guard-runtime.ts` (the tool-lifecycle adapter), `profiles.ts` (profile registry, the model overlay and the `workflow.defaultProfile` setting — no Pi runtime needed, unit-testable), `provider-retarget.ts` (guarded, backed-up `provider` ref migration for profiles/roles — pure document rewrite plus a two-phase file apply), `picker.ts` (the fuzzy-filterable picker primitives), and the Review Mode modules: `review.ts` (config, prompt, state, transcript, child session — no runtime imports, so it is unit-testable), `review-providers.ts` (parent→reviewer provider seeding and the provider-agnostic auth preflight), `review-tools.ts` (the reviewer's tool set), `review-runtime.ts` (round orchestration), `review-ui.ts` (the main-transcript entries: line buffer, formatters, renderers), `review-handoff.ts` (pure pending-gate correlation, supersede and reload-recovery decisions), `handoff-config.ts` (the `workflow.handoff` target config, coercion/merge/read-write, presenter decision and `/handoff` completions — no runtime imports, unit-testable), `handoff-view.ts` (pure native-handoff question/choice decisions: the plan-text cap, the bottom-sheet question and the Approve/Feedback/Skip mapping — no runtime imports, unit-testable). Hot-reload via `/reload` when placed in `~/.pi/agent/extensions/workflow/` or loaded via `pi.extensions` manifest.
 
 ### Todo identity and plan reconciliation
 
@@ -1779,7 +2021,8 @@ Direct Build now finishes an authorized list instead of ending at the model's fi
 
 - **Start**: selecting **Direct Build** for an approved plan starts execution in this session. The approved kickoff is created once by the route owner (one ticket), and Pi's own busy signal decides when it is delivered: idle → now, busy (including the first approval inside the Plan run's `agent_end`) → released once at a non-aborted `agent_settled`. Aborted settlements never release it and it is never re-sent. The first model turn must publish the initial TODO batch (see [Direct Build initialization](#direct-build-initialization)); continuation is armed only after that batch is stored.
 - **Manual switch**: `/build`/Tab stays passive. The first human work request that names the current work (e.g. "continue where you left off", "continue the current TODO list") arms the list; extension-authored, steered, quoted, negated, one-step or question text never arms it.
-- **Continuation**: at Pi's final actionable boundary (`agent_before_settle`, after retries/compaction/queued input) an armed Build with open rows may request one more in-run turn, appending a short hidden instruction. Progress is measured by completed-row identity, not by list revision. It stops on Escape/abort, provider error, a length stop, queued human work, a genuine blocker, or the budgets: 2 consecutive no-progress continuations, 32 continuations, 90 minutes, or insufficient/unknown context headroom (it asks for `/compact` instead of guessing).
+- **Continuation**: at Pi's final actionable boundary (`agent_before_settle`, after retries/compaction/queued input) an armed Build with open rows may request one more in-run turn, appending a short hidden instruction. Progress is measured by completed-row identity, not by list revision. It stops on Escape/abort, provider error, queued human work, a genuine blocker, or the configured budgets; insufficient/unknown context headroom asks for `/compact` instead of guessing. A fresh zero-tool `length` response at a known output cap gets **one guarded automatic recovery per active row and approved scope**, only with reliable usage and enough context for the next small edit. The recovery directive asks for one anchored edit, not a whole-file rewrite. A second cutoff, ambiguous cap/usage, unresolved tool work, insufficient context, or an unconfirmed durable marker pauses with actionable guidance instead of retrying. The branch-local marker survives reloads without auto-starting on load; rewind/fork tombstones prevent stale replay. Length recovery is separate from shell-recovery charging.
+- **Length-recovery policy**: `workflow.lengthRecovery.automatic` defaults to `true`. Set it to `false` to disable only automatic length recovery; bounded diagnostics, pause notices, and manual small-edit resume guidance remain enabled. The setting is read from the effective Pi settings and does not alter model, provider, reasoning, timeout, or global configuration.
 - **Blockers**: `workflow_todo {action:"pause", text:"<reason>", step?}` records a real external blocker without touching the list; the next boundary pauses and shows one notice with done/remaining counts and the first open ref.
 - **Honest limits**: the continuation proves only that the host accepted another request, never that a row was verified. Completion (`Build Complete!`) is emitted only at true settlement, never on a retryable low-level `agent_end`, and never for an all-cancelled/empty list. Pi SDK 1.5.0+ with both actionable-boundary and settled hooks is required; a legacy adapter still receives its one approved kickoff but is told that automatic continuation is unavailable.
 - **Update**: `workflow_todo {action:"update", todos:[{ref?, text?, status?}]}` replaces the whole list — TodoWrite/todowrite/update_plan semantics. A `ref` is resolved by canonical ref, then normalized text, then leniently by plan label / group-qualified ref / unique text; a ref that had to be resolved leniently (or matched nothing and was added) is reported under `Warnings:` in the tool result. `done`/`pending` are idempotent single-item sets; `toggle` is a convenience flip; `add` appends an ad-hoc item; `clear` empties. At the start of an approved Direct Build the **first** `update` is a special atomic batch (see [Direct Build initialization](#direct-build-initialization)); after publication the normal wholesale semantics apply.
@@ -1836,6 +2079,20 @@ Plannotator's loopback URL is valid — the same URL loads when you use the tab'
 - **`/handoff native`** disables the browser presenter for future handoffs entirely.
 
 `timeoutMs` only bounds the bus request (`plannotator:request`), not how long the browser decision may take. If the embedded tab stays blank, use the globe or `/handoff fallback`. This is a host-side rendering issue; a separate Pi Desktop investigation should capture the web tab's console/URL.
+
+### Director nested Reviewer: `not in the model registry` or `no usable auth`
+
+A Planner child and its nested Reviewer run in isolated in-process sessions. The Director now forwards the root provider registrations in memory at both Planner and Orchestrator dispatch, so an extension-only provider is seeded into each isolated child runtime before the Reviewer or Builder starts. The static `models.json` does not need a model table for that provider; a temporary projection limited to provider name, base URL and API type still resolves through the carried registration.
+
+If a startup still fails, the failure is recorded on the `plan_ready` handoff as `reviewVerdict: failed` with a bounded, sanitized `reviewFailure` (usually `kind: bootstrap`, naming the route and the missing registration/auth/SDK cause). No Builder is dispatched and the plan is preserved. Check the failing route printed separately from the currently selected replacement, then recover the exact plan with `director_resume` (or `director_delegate_review` on the legacy engine); use `director_retry` only when a fresh Planner is intended. A repeated unchanged failure is bounded by the existing review-retry budget and stops with an actionable explanation.
+
+### Director review failed or was skipped while required
+
+A missing Reviewer session, failed preflight, missing submission, or required review skipped by local settings records `failed`, never `rejected`. Only a Reviewer's actual content verdict (`revise`/`block`) records `rejected` and enables bounded content feedback to the retained Planner. `off` is recorded only when the authorized run snapshot disabled review; toggling project Review Mode later cannot waive required review, and contradictory evidence (an approved verdict beside a failure record) blocks approval.
+
+### `predecessor_branch_unverifiable`: ambiguous or unreadable saved session
+
+Pi session files start with a `type: "session"` header. Workflow treats that header as metadata, excludes it from branch entries and leaf selection, accepts the standard null-parent first entry and the narrow historical first-entry link to that file's unique header id, and rejects conflicting headers, duplicate ids, missing parents, cycles, disconnected ancestry, malformed lines and real forks. A real fork still blocks reconciliation; do not edit the JSONL by hand. Reconcile only the selected branch or start a separately authorized new run.
 
 ## Development
 

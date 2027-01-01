@@ -133,6 +133,9 @@ export function createTodoStore(owner: TodoListOwner = "ordinary"): TodoStore {
         };
       }
       const result = applyTodoUpdate(store.items, incoming);
+      if (result.refused) {
+        return { ...result, items: [...store.items], revision: store.revision };
+      }
       store.items = result.items;
       store.revision += 1;
       return { ...result, revision: store.revision };
@@ -149,7 +152,10 @@ export function createTodoStore(owner: TodoListOwner = "ordinary"): TodoStore {
     setStatus(ref, status) {
       const resolved = resolveTodoRef(store.items, ref);
       if (!resolved.item) return undefined;
-      setTodoStatus(resolved.item, status);
+      if (itemStatus(resolved.item) !== status) {
+        setTodoStatus(resolved.item, status);
+        store.revision += 1;
+      }
       return resolved.item;
     },
 
@@ -157,6 +163,7 @@ export function createTodoStore(owner: TodoListOwner = "ordinary"): TodoStore {
       const resolved = resolveTodoRef(store.items, ref);
       if (!resolved.item) return undefined;
       setTodoStatus(resolved.item, isDone(resolved.item) ? "pending" : "completed");
+      store.revision += 1;
       return resolved.item;
     },
 
@@ -177,6 +184,7 @@ export function createTodoStore(owner: TodoListOwner = "ordinary"): TodoStore {
         source: "agent",
       };
       store.items = [...store.items, item];
+      store.revision += 1;
       return { item, duplicate: false };
     },
 

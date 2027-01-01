@@ -391,6 +391,28 @@ test("review settings: maxRevisions defaults to 3", () => {
   assert.equal(config.maxRevisions, 3);
 });
 
+test("review settings: idleTimeoutMs defaults, clamps and 0 disables", () => {
+  assert.equal(DEFAULT_REVIEW_MODE_CONFIG.idleTimeoutMs, 180_000);
+  assert.equal(coerceReviewModeConfig({}).idleTimeoutMs, 180_000);
+  assert.equal(
+    coerceReviewModeConfig({ idleTimeoutMs: 30_000 }).idleTimeoutMs,
+    30_000,
+  );
+  assert.equal(
+    coerceReviewModeConfig({ idleTimeoutMs: 1_000 }).idleTimeoutMs,
+    30_000,
+  );
+  assert.equal(
+    coerceReviewModeConfig({ idleTimeoutMs: 9_000_000 }).idleTimeoutMs,
+    900_000,
+  );
+  assert.equal(coerceReviewModeConfig({ idleTimeoutMs: 0 }).idleTimeoutMs, 0);
+  assert.equal(
+    coerceReviewModeConfig({ idleTimeoutMs: "junk" }).idleTimeoutMs,
+    180_000,
+  );
+});
+
 test("review settings: maxRevisions clamps to 0..5 and junk falls back to 3", () => {
   assert.equal(coerceReviewModeConfig({ maxRevisions: 0 }).maxRevisions, 0);
   assert.equal(coerceReviewModeConfig({ maxRevisions: -2 }).maxRevisions, 0);

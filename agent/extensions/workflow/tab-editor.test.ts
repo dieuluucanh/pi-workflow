@@ -18,6 +18,7 @@ import {
   seedPromptHistory,
   type PromptHistoryEntry,
 } from "./tab-editor.ts";
+import { orchestratorActivity } from "./orchestrator-activity.ts";
 
 const theme = {
   borderColor: (text: string) => text,
@@ -204,6 +205,69 @@ test("an overflowing border keeps the phase word intact", () => {
   const line = (editor as any).renderTopBorder(16, 0);
   assert.match(line, /Working/);
   assert.ok(visibleWidth(line) <= 16);
+});
+
+test("the visible border pins A-abort and B-pause across host activity widths", () => {
+  const fixture = (kind: "abort" | "pause", rootActivity: "ready" | "working") =>
+    orchestratorActivity(
+      kind === "abort"
+        ? {
+            runPhase: "paused",
+            blockedReason: "Aborted: user abort",
+            escAvailable: true,
+            rootActivity,
+          }
+        : {
+            runPhase: "paused",
+            child: { phase: "paused", pausePending: false } as never,
+            escAvailable: true,
+            rootActivity,
+          },
+    );
+  for (const kind of ["abort", "pause"] as const) {
+    let root: "ready" | "working" | "settled" = "ready";
+    const editor = makeHookEditor({
+      activity: () =>
+        fixture(kind, root === "working" ? "working" : "ready") as WorkflowEditorActivity,
+    });
+    editor.setWorkingStatusIndicator({
+      kind: "working",
+      renderSpinnerInBorder: () => "⠋",
+      renderInBorder: () => "⠋ Working…",
+      dispose: () => {},
+    } as never);
+    const widths = [138, 80, 40, 24];
+    const frames = () =>
+      widths.map((width) => String((editor as any).renderTopBorder(width, 0)));
+
+    const idleFrames = frames();
+    root = "working";
+    editor.refreshStatus();
+    const activeFrames = frames();
+    root = "settled";
+    editor.refreshStatus();
+    const settledFrames = frames();
+
+    idleFrames.forEach((frame, index) => {
+      if (widths[index] === 24) {
+        assert.match(frame, /Orchestrator ready/, `${kind} idle narrow width 24`);
+      } else {
+        assert.match(frame, /Orchestrator ready · Builder (aborted|paused)/, `${kind} idle width ${widths[index]}`);
+      }
+      assert.doesNotMatch(frame, /⠋/);
+    });
+    activeFrames.forEach((frame, index) => {
+      assert.match(frame, /⠋/, `${kind} active spinner width ${widths[index]}`);
+      if (widths[index] === 24) {
+        assert.match(frame, /Orchestrator working/, `${kind} active narrow width 24`);
+      } else {
+        assert.match(frame, /Orchestrator working · Builder (aborted|paused)/, `${kind} active width ${widths[index]}`);
+      }
+      assert.notEqual(frame, idleFrames[index]);
+      assert.ok(visibleWidth(frame) <= widths[index]);
+    });
+    assert.deepEqual(settledFrames, idleFrames, "settlement restores the exact idle frame");
+  }
 });
 
 test("a warm pause renders the paused line with resume", () => {

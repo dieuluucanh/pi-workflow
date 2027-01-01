@@ -225,3 +225,91 @@ test("mode transition: staying in Orchestrator is not blocked by its own run", (
     { ok: true },
   );
 });
+
+// ── Director ownership (plan step 3) ─────────────────────────────────
+
+test("transition: leaving a running or paused Director is refused", () => {
+  for (const directorRunPhase of ["running", "paused"] as const) {
+    for (const target of ["plan", "build", "orchestrator", null] as const) {
+      const refused = admitModeTransition({
+        currentMode: "director",
+        target,
+        directorRunPhase,
+      });
+      assert.equal(refused.ok, false, `${directorRunPhase} → ${String(target)}`);
+      if (!refused.ok) {
+        assert.equal(refused.code, "director-run");
+        assert.match(refused.reason, /Director run owns this session/);
+      }
+    }
+  }
+});
+
+test("transition: a settled Director run does not block leaving", () => {
+  for (const directorRunPhase of [
+    "ready",
+    "complete",
+    "incomplete",
+    "interrupted",
+  ] as const) {
+    assert.deepEqual(
+      admitModeTransition({
+        currentMode: "director",
+        target: "plan",
+        directorRunPhase,
+      }),
+      { ok: true },
+      directorRunPhase,
+    );
+  }
+});
+
+test("transition: a Director child with exclusive custody refuses leaving", () => {
+  const refused = admitModeTransition({
+    currentMode: "director",
+    target: "build",
+    directorChildPhase: "running",
+  });
+  assert.equal(refused.ok, false);
+  if (!refused.ok) {
+    assert.equal(refused.code, "director-child");
+    assert.match(refused.reason, /Director child owns the session/);
+  }
+  // A paused child still owns custody until it is released or aborted.
+  const paused = admitModeTransition({
+    currentMode: "director",
+    target: "build",
+    directorChildPhase: "paused",
+  });
+  assert.equal(paused.ok, false);
+  if (!paused.ok) assert.equal(paused.code, "director-child");
+  // A disposed/idle child owns nothing.
+  assert.deepEqual(
+    admitModeTransition({
+      currentMode: "director",
+      target: "build",
+      directorChildPhase: "idle",
+    }),
+    { ok: true },
+  );
+});
+
+test("transition: staying in Director and entering it are always admitted", () => {
+  assert.deepEqual(
+    admitModeTransition({
+      currentMode: "director",
+      target: "director",
+      directorRunPhase: "running",
+      directorChildPhase: "running",
+    }),
+    { ok: true },
+  );
+  assert.deepEqual(
+    admitModeTransition({
+      currentMode: "plan",
+      target: "director",
+      directorRunPhase: "paused",
+    }),
+    { ok: true },
+  );
+});

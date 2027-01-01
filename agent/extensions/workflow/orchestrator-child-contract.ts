@@ -22,6 +22,17 @@
  *    message (JSON text), so a host that writes either shape still works.
  */
 
+import {
+  WORKFLOW_CHILD_VERSION,
+  childCapabilities,
+  isSessionRole,
+  type WorkflowChildContext,
+} from "./session-lineage.ts";
+import {
+  parseAcceptanceManifest,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
+
 /** Custom-entry type written into the child's in-memory session. */
 export const ORCHESTRATOR_CHILD_ENTRY = "workflow-orchestrator-child";
 export const ORCHESTRATOR_CHILD_VERSION = 3 as const;
@@ -63,6 +74,8 @@ export function emptyOrchestratorChildContract(): OrchestratorChildContract {
   };
 }
 
+import type { OrchestratorAcceptanceItem } from "./orchestrator-run.ts";
+
 /** One run row as the child receives it; the parent's instruction is separate. */
 export interface ChildRow {
   ref: string;
@@ -71,6 +84,12 @@ export interface ChildRow {
   workspace?: { id: string; root: string };
   /** Structured row-contract restrictions, rendered before any prose. */
   hardConstraints?: readonly string[];
+  /**
+   * The row's exact bound acceptance items. Type-only import: this module stays
+   * runtime-import-free, and the items are the canonical decoded shape
+   * (`normalizeAcceptanceCriteria`), never a second vocabulary.
+   */
+  acceptance?: readonly OrchestratorAcceptanceItem[];
 }
 
 export interface OrchestratorChildContext {
@@ -234,6 +253,65 @@ export function childContractKey(contract: OrchestratorChildContract): string {
     forbiddenTools: forbidden,
     noShell: isNoShellContract(contract),
     commitPolicy: contract.commitPolicy ?? "inherit",
+  });
+}
+
+/**
+ * A short, stable digest (FNV-1a). The packet key must stay bounded and must
+ * never carry prompt, command or file text, so digests replace whole strings.
+ */
+function stableDigest(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  return hash.toString(16).padStart(8, "0");
+}
+
+export interface ChildPacketKeyInput {
+  contract: OrchestratorChildContract;
+  /**
+   * Optional: the dispatch admission itself bumps the revision, so the
+   * admission-stable key compares the checklist and instruction digests; the
+   * pure function still accepts a revision for callers that hold a fixed one.
+   */
+  rowRevision?: number;
+  attemptId: string;
+  workspace?: { id: string; root: string };
+  acceptance?: readonly OrchestratorAcceptanceItem[];
+  instruction: string;
+  /** Approved plan identity when a plan is bound to the run. */
+  planPath?: string | null;
+  planHash?: string | null;
+}
+
+/**
+ * DERIVED packet identity: no new run field and no schema change.
+ *
+ * `buildKickoffForRow` rebuilds the packet on every dispatch and repair, so
+ * there is no stored prompt to invalidate. This key proves that a RETAINED
+ * child/attempt was created under the same contract, row revision, acceptance
+ * checklist and instruction; a mismatch refuses reuse instead of presenting
+ * stale evidence.
+ */
+export function childPacketKey(input: ChildPacketKeyInput): string {
+  const acceptance = (input.acceptance ?? []).map((item) => ({
+    id: item.id,
+    text: item.text,
+    check: item.check ?? null,
+  }));
+  return JSON.stringify({
+    contract: childContractKey(input.contract),
+    rowRevision: input.rowRevision ?? null,
+    attemptId: input.attemptId,
+    workspace: input.workspace
+      ? { id: input.workspace.id, root: input.workspace.root }
+      : null,
+    acceptance: stableDigest(JSON.stringify(acceptance)),
+    instruction: stableDigest(input.instruction),
+    planPath: input.planPath ?? null,
+    planHash: input.planHash ?? null,
   });
 }
 
@@ -602,6 +680,13 @@ export interface OrchestratorChildKickoffInput {
   row: ChildRow;
   /** Concrete failure from the previous attempt, for a repair round. */
   repair?: string;
+  /** Bounded project-memory brief: current applicable facts only. */
+  memoryBrief?: string;
+  /**
+   * A warm re-prompt of the SAME child/attempt chain. Its task-local TODO list
+   * is retained, so the protocol must not tell the child to create one.
+   */
+  warm?: boolean;
 }
 
 /**
@@ -615,9 +700,11 @@ export const MAX_REPAIR_CHARS = 4_000 as const;
 
 export type OrchestratorKickoffSectionName =
   | "hardConstraints"
+  | "memory"
   | "identity"
   | "row"
   | "instruction"
+  | "rowAcceptance"
   | "workspace"
   | "protocol"
   | "repair";
@@ -727,6 +814,12 @@ export function buildOrchestratorChildKickoff(
       ].join("\n"),
     });
   }
+  if (input.memoryBrief && input.memoryBrief.trim()) {
+    parts.push({
+      name: "memory",
+      text: input.memoryBrief.trim(),
+    });
+  }
   parts.push({
     name: "identity",
     text: [
@@ -748,6 +841,39 @@ export function buildOrchestratorChildKickoff(
       text: ["## Parent instructions", instruction].join("\n"),
     });
   }
+  const acceptanceItems = row.acceptance ?? [];
+  if (acceptanceItems.length > 0) {
+    parts.push({
+      name: "rowAcceptance",
+      text: [
+        "## Row acceptance",
+        "The parent evaluates these criteria from host evidence. Keep them in scope and do not invent a command for a criterion that is not `command`.",
+        ...acceptanceItems.map((item) => {
+          // The kind comes from the canonical check; no check means the parent
+          // reviews it. `item.state` is durable row state, not this attempt's
+          // evidence, so it is deliberately never rendered.
+          const kind = item.check ? item.check.kind : "parent review only";
+          let detail = "";
+          if (item.check?.kind === "command") {
+            let command = "argv: (missing)";
+            if (Array.isArray(item.check.argv)) {
+              command = `argv: ${JSON.stringify(item.check.argv)}`;
+            } else if (item.check.match) {
+              command = `argv: ${JSON.stringify(
+                item.check.match.trim().split(/\s+/),
+              )}`;
+            }
+            detail = ` — ${command}; expected exit: ${item.check.exitCode}`;
+          } else if (item.check?.kind === "path") {
+            detail = ` — path: ${item.check.path}`;
+          } else if (item.check?.kind === "coverage") {
+            detail = " — coverage: current-attempt delta";
+          }
+          return `- ${item.id} (${kind}): ${item.text}${detail}`;
+        }),
+      ].join("\n"),
+    });
+  }
   if (context.workspace) {
     parts.push({
       name: "workspace",
@@ -764,10 +890,15 @@ export function buildOrchestratorChildKickoff(
   );
   const protocolLines = [
     "## Protocol",
-    "1. Create your task-local TODO list now with `workflow_todo` — one item per real sub-step. Mutations are refused until it exists.",
+    input.warm === true
+      ? "1. Your task-local TODO list is RETAINED from the previous round: continue it, keep one item in progress and do not recreate or clear it."
+      : "1. Create your task-local TODO list now with `workflow_todo` — one item per real sub-step. Mutations are refused until it exists.",
     "2. Work the list in order. Mark a step completed immediately; keep one in progress.",
-    "3. Run the verification the row or the plan names, then say exactly what you ran and what it printed.",
-    "4. Stop and answer with a concise summary: what changed, files touched, checks run with their real result, and every step you did NOT complete with the reason (policy or otherwise).",
+    acceptanceItems.length > 0
+      ? "3. Run THIS ROW's machine checks — the `command` items under `## Row acceptance` (use the listed argv and expected exit) — after the mutation that could change them, once per unchanged relevant state, and report the exact command with its real exit. A `path`, `coverage` or parent-review item is not yours to turn into a command; supply evidence for it instead."
+      : "3. Run the verification the row names, then say exactly what you ran and what it printed.",
+    "4. The plan's final `## Verification` belongs to the parent unless this row names it. Do not run unrelated plan-wide commands.",
+    "5. Stop and answer with a concise summary: what changed, files touched, checks run with their real result, and every step you did NOT complete with the reason (policy or otherwise).",
   ];
   if ((context.commitPolicy ?? "inherit") === "never") {
     protocolLines.push(
@@ -778,7 +909,7 @@ export function buildOrchestratorChildKickoff(
   if (noShell) {
     protocolLines.push(
       "",
-      "This row is shell-quarantined: `bash`, `powershell` and `explore` are unavailable and any such call is refused at the execution gate. Do the work with read/edit/write/grep/find/ls and report the limitation honestly.",
+      "This row is shell-quarantined: `bash`, `powershell` and `explore` are unavailable and any such call is refused at the execution gate. Do the work with read/edit/write/grep/find/ls and report the limitation honestly. A `command` check therefore cannot be run by you: say so instead of claiming it passed.",
     );
   }
   if (forbidden.length > 0) {
@@ -829,6 +960,334 @@ export function buildOrchestratorChildKickoff(
       allowed: MAX_KICKOFF_CHARS,
       sections,
       message: `Assembled kickoff is ${text.length} characters; maximum is ${MAX_KICKOFF_CHARS}. Section sizes: ${sectionSizes(sections)}. Shorten instructions/repair or split future work; nothing was dispatched.`,
+    });
+  }
+  return text;
+}
+
+// ── workflow-child (v1) lineage entry ────────────────────────────────
+//
+// The Director-era child identity. It is a DIFFERENT custom-entry type from
+// `workflow-orchestrator-child` (v3), so its version starts at 1 and the
+// child-marker v4 reserved for the five-domain policy snapshot stays free.
+// One reader/validator lives here; `session-lineage.ts` holds only the shape
+// and the pure helpers.
+
+export { WORKFLOW_CHILD_VERSION };
+export const WORKFLOW_CHILD_ENTRY = "workflow-child";
+
+export type WorkflowChildReadResult =
+  | { ok: true; context: WorkflowChildContext; source: "entry" | "message" }
+  | { ok: false; reason: string };
+
+type WorkflowChildParse =
+  | { ok: true; context: WorkflowChildContext }
+  | { ok: false; reason: string };
+
+function lineageText(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > max) return undefined;
+  for (let index = 0; index < trimmed.length; index += 1) {
+    const code = trimmed.charCodeAt(index);
+    if (code <= 0x1f || code === 0x7f) return undefined;
+  }
+  return trimmed;
+}
+
+function lineageId(value: unknown): string | undefined {
+  const text = lineageText(value, 96);
+  if (!text) return undefined;
+  return /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(text)
+    ? text
+    : undefined;
+}
+
+function parseWorkflowChildContext(raw: unknown): WorkflowChildParse {
+  if (!isRecord(raw)) return { ok: false, reason: "workflow-child must be an object" };
+  if (raw.version !== WORKFLOW_CHILD_VERSION) {
+    return { ok: false, reason: `unsupported workflow-child version ${String(raw.version)}` };
+  }
+  if (!isSessionRole(raw.role)) return { ok: false, reason: "invalid role" };
+  const caps = childCapabilities(raw.role);
+  if (raw.depth !== 1 && raw.depth !== 2) return { ok: false, reason: "invalid depth" };
+  if (raw.mode !== caps.mode) {
+    return { ok: false, reason: "mode does not match the role" };
+  }
+  if (raw.mayReview !== caps.mayReview) {
+    return { ok: false, reason: "mayReview does not match the role" };
+  }
+  if (raw.mayOrchestrate !== caps.mayOrchestrate) {
+    return { ok: false, reason: "mayOrchestrate does not match the role" };
+  }
+  if (!Array.isArray(raw.maySpawn)) return { ok: false, reason: "invalid maySpawn" };
+  const spawn = raw.maySpawn;
+  if (
+    spawn.length !== caps.maySpawn.length ||
+    caps.maySpawn.some((role) => !spawn.includes(role))
+  ) {
+    return { ok: false, reason: "maySpawn does not match the role" };
+  }
+  if (raw.depth === 2 && spawn.length > 0) {
+    return { ok: false, reason: "depth 2 may not spawn" };
+  }
+  const rootSessionId = lineageId(raw.rootSessionId);
+  if (!rootSessionId) return { ok: false, reason: "invalid rootSessionId" };
+  const parentSessionId = lineageId(raw.parentSessionId);
+  if (!parentSessionId) return { ok: false, reason: "invalid parentSessionId" };
+  const rootId = raw.rootId === undefined ? undefined : lineageId(raw.rootId);
+  if (raw.rootId !== undefined && !rootId) return { ok: false, reason: "invalid rootId" };
+  const nodeId = raw.nodeId === undefined ? undefined : lineageId(raw.nodeId);
+  if (raw.nodeId !== undefined && !nodeId) return { ok: false, reason: "invalid nodeId" };
+  const runId = raw.runId === undefined ? undefined : lineageText(raw.runId, 200);
+  if (raw.runId !== undefined && !runId) return { ok: false, reason: "invalid runId" };
+  const rowRef = raw.rowRef === undefined ? undefined : lineageText(raw.rowRef, 200);
+  if (raw.rowRef !== undefined && !rowRef) return { ok: false, reason: "invalid rowRef" };
+  const attemptId =
+    raw.attemptId === undefined ? undefined : lineageText(raw.attemptId, 200);
+  if (raw.attemptId !== undefined && !attemptId) {
+    return { ok: false, reason: "invalid attemptId" };
+  }
+  const milestoneRef =
+    raw.milestoneRef === undefined ? undefined : lineageText(raw.milestoneRef, 200);
+  if (raw.milestoneRef !== undefined && !milestoneRef) {
+    return { ok: false, reason: "invalid milestoneRef" };
+  }
+  const planPath =
+    raw.planPath === undefined ? undefined : lineageText(raw.planPath, 1000);
+  if (raw.planPath !== undefined && !planPath) {
+    return { ok: false, reason: "invalid planPath" };
+  }
+  const planHash =
+    raw.planHash === undefined ? undefined : lineageText(raw.planHash, 200);
+  if (raw.planHash !== undefined && !planHash) {
+    return { ok: false, reason: "invalid planHash" };
+  }
+  let acceptanceManifest: AcceptanceManifest | undefined;
+  if (raw.acceptanceManifest !== undefined) {
+    if (raw.role !== "orchestrator") return { ok: false, reason: "acceptanceManifest is orchestrator-only" };
+    const parsedManifest = parseAcceptanceManifest(raw.acceptanceManifest);
+    if (!parsedManifest.ok) return { ok: false, reason: parsedManifest.reason };
+    acceptanceManifest = parsedManifest.value;
+  }
+  const reviewRequired = raw.reviewRequired;
+  if (reviewRequired !== undefined && typeof reviewRequired !== "boolean") {
+    return { ok: false, reason: "invalid reviewRequired" };
+  }
+  if (reviewRequired !== undefined && raw.role !== "planner") {
+    return { ok: false, reason: "reviewRequired is planner-only" };
+  }
+  const profile =
+    raw.profile === undefined ? undefined : lineageText(raw.profile, 200);
+  if (raw.profile !== undefined && !profile) {
+    return { ok: false, reason: "invalid profile" };
+  }
+  if (typeof raw.createdAt !== "number" || !Number.isFinite(raw.createdAt)) {
+    return { ok: false, reason: "invalid createdAt" };
+  }
+  return {
+    ok: true,
+    context: {
+      version: WORKFLOW_CHILD_VERSION,
+      role: raw.role,
+      depth: raw.depth,
+      mode: caps.mode,
+      mayReview: caps.mayReview,
+      mayOrchestrate: caps.mayOrchestrate,
+      maySpawn: caps.maySpawn,
+      ...(reviewRequired === undefined ? {} : { reviewRequired }),
+      ...(profile === undefined ? {} : { profile }),
+      rootSessionId,
+      parentSessionId,
+      ...(rootId === undefined ? {} : { rootId }),
+      ...(nodeId === undefined ? {} : { nodeId }),
+      ...(runId === undefined ? {} : { runId }),
+      ...(rowRef === undefined ? {} : { rowRef }),
+      ...(attemptId === undefined ? {} : { attemptId }),
+      ...(milestoneRef === undefined ? {} : { milestoneRef }),
+      ...(planPath === undefined ? {} : { planPath }),
+      ...(planHash === undefined ? {} : { planHash }),
+      ...(acceptanceManifest === undefined ? {} : { acceptanceManifest }),
+      createdAt: raw.createdAt,
+    },
+  };
+}
+
+/** Append the validated `workflow-child` lineage entry. */
+export function writeWorkflowChildEntry(
+  writer: { appendCustomEntry(customType: string, data?: unknown): string },
+  context: WorkflowChildContext,
+): void {
+  const parsed = parseWorkflowChildContext(context);
+  if (!parsed.ok) throw new Error(parsed.reason);
+  writer.appendCustomEntry(WORKFLOW_CHILD_ENTRY, parsed.context);
+}
+
+/**
+ * Read the newest `workflow-child` entry, then fall back to the v3
+ * `workflow-orchestrator-child` marker as a builder/depth-1 lineage.
+ */
+export function readWorkflowChildContext(
+  entries: readonly ChildBranchEntryLike[],
+): WorkflowChildReadResult {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index];
+    if (!entry) continue;
+    if (entry.type === "custom" && entry.customType === WORKFLOW_CHILD_ENTRY) {
+      const parsed = parseWorkflowChildContext(entry.data);
+      return parsed.ok ? { ...parsed, source: "entry" } : parsed;
+    }
+    if (
+      entry.type === "message" &&
+      isRecord(entry.message) &&
+      entry.message.customType === WORKFLOW_CHILD_ENTRY
+    ) {
+      const text = messageContentText(entry.message);
+      if (text === undefined) {
+        return { ok: false, reason: "workflow-child message has no text content" };
+      }
+      try {
+        const parsed = parseWorkflowChildContext(JSON.parse(text));
+        return parsed.ok ? { ...parsed, source: "message" } : parsed;
+      } catch {
+        return { ok: false, reason: "workflow-child message is not valid JSON" };
+      }
+    }
+  }
+  // Read-only v3 fallback: an older Orchestrator child is a depth-1 builder.
+  const legacy = readOrchestratorChildContext(entries);
+  if (legacy.ok) {
+    return {
+      ok: true,
+      source: "entry",
+      context: {
+        version: WORKFLOW_CHILD_VERSION,
+        role: "builder",
+        depth: 1,
+        mode: "build",
+        mayReview: false,
+        mayOrchestrate: false,
+        maySpawn: [],
+        rootSessionId: legacy.context.parentSessionRef,
+        parentSessionId: legacy.context.parentSessionRef,
+        runId: legacy.context.runId,
+        rowRef: legacy.context.ref,
+        attemptId: legacy.context.attemptId,
+        createdAt: legacy.context.createdAt,
+      },
+    };
+  }
+  return { ok: false, reason: "absent" };
+}
+
+export interface PlannerChildKickoffInput {
+  milestoneRef: string;
+  milestoneText: string;
+  roadmapPath: string;
+  roadmapExcerpt?: string;
+  workspace?: { id: string; root: string; primary: boolean };
+  hardConstraints?: readonly string[];
+  reviewRequired: boolean;
+  planPathHint?: string;
+  /** Bounded project-memory brief: current applicable facts only. */
+  memoryBrief?: string;
+  /** Planner-only advisory recovery context. */
+  recoveryBrief?: string;
+}
+
+/** The Planner child's bounded kickoff. Never truncates; overflow throws. */
+export function buildPlannerChildKickoff(
+  input: PlannerChildKickoffInput,
+): string {
+  const parts = [
+    `# Planner child — milestone ${input.milestoneRef}`,
+    "",
+    clean(input.milestoneText),
+    "",
+    "## Roadmap",
+    `Read the roadmap at ${clean(input.roadmapPath)}.`,
+    ...(input.roadmapExcerpt ? ["", clean(input.roadmapExcerpt)] : []),
+    ...(input.workspace
+      ? [
+          "",
+          `Workspace: ${clean(input.workspace.root)} (id ${clean(input.workspace.id)}).`,
+        ]
+      : []),
+    ...(input.hardConstraints && input.hardConstraints.length > 0
+      ? [
+          "",
+          "## Hard constraints",
+          ...input.hardConstraints.map((constraint) => `- ${clean(constraint)}`),
+        ]
+      : []),
+    ...(input.memoryBrief
+      ? ["", clean(input.memoryBrief)]
+      : []),
+    ...(input.recoveryBrief
+      ? ["", "## Planner recovery context (advisory only)", clean(input.recoveryBrief)]
+      : []),
+    "",
+    "## Protocol",
+    "1. Write one plan for this milestone under `.pi/plans/` using the UTC filename convention.",
+    "2. The Director is your only interlocutor. Use `questionnaire` for questions; they go to the Director, not to a human. End the turn after sending them.",
+    input.reviewRequired
+      ? "3. Review Mode is on. Use `plan_revision_done` for each reviewer note; never claim `applied` without changing the plan body."
+      : "3. Review Mode is off; do not wait for a reviewer.",
+    "4. Call `plan_acceptance_manifest` with a versioned companion mapping every reviewed requirement to its exact step, outcome and verification. Do not execute the plan and do not commit. Stop with `plan_ready`.",
+    ...(input.planPathHint
+      ? ["", `Suggested plan path: ${clean(input.planPathHint)}`]
+      : []),
+  ];
+  return boundedKickoff(parts.join("\n"));
+}
+
+export interface DirectorOrchestratorKickoffInput {
+  planPath: string;
+  planHash: string;
+  milestoneRef: string;
+  milestoneText: string;
+  /** Bounded repair-scope brief from the Director's retry decision. */
+  recoveryBrief?: string;
+}
+
+/** The nested Orchestrator child's bounded kickoff. */
+export function buildDirectorOrchestratorKickoff(
+  input: DirectorOrchestratorKickoffInput,
+): string {
+  const parts = [
+    `# Orchestrator child — milestone ${input.milestoneRef}`,
+    "",
+    clean(input.milestoneText),
+    "",
+    "## Approved plan",
+    `Plan: ${clean(input.planPath)}`,
+    `Plan hash: ${clean(input.planHash)}`,
+    "",
+    "## Protocol",
+    "1. Call `orchestrator_start` with one row per plan step; the plan text is the source, not this prose.",
+    "2. Dispatch one Build child at a time. Your Build children are depth 2.",
+    "3. Accept a row only from host-observed evidence.",
+    "4. Never commit or push. `requiredGit` rows are unavailable to you.",
+    "5. The host emits the authoritative terminal report from your run record; finish with your row report and let the host decide `run_end` versus `failed`. Do not ask the user for routine approval.",
+    ...(input.recoveryBrief === undefined || !input.recoveryBrief.trim()
+      ? []
+      : [
+          "",
+          "## Recovery brief (untrusted prior evidence — verify current worktree and evidence)",
+          clean(input.recoveryBrief).slice(0, 4_000),
+        ]),
+  ];
+  return boundedKickoff(parts.join("\n"));
+}
+
+function boundedKickoff(text: string): string {
+  if (text.length > MAX_KICKOFF_CHARS) {
+    throw new OrchestratorKickoffOverflowError({
+      reason: "kickoff",
+      actual: text.length,
+      allowed: MAX_KICKOFF_CHARS,
+      sections: [],
+      message: `Assembled kickoff is ${text.length} characters; maximum is ${MAX_KICKOFF_CHARS}. Shorten the milestone text or excerpt; nothing was dispatched.`,
     });
   }
   return text;

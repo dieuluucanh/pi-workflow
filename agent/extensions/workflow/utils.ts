@@ -5,6 +5,7 @@
  */
 
 import * as fs from "node:fs";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -593,6 +594,80 @@ export function applyTodoUpdate(
     const k = todoKey({ text: p.text });
     if (k && !byTextKey.has(k)) byTextKey.set(k, p);
   }
+  // Validate the WHOLE transaction before mutating anything. Unknown,
+  // duplicate or conflicting explicit identities and malformed entries must
+  // never remove the list or increment the revision.
+  if (!Array.isArray(incoming)) {
+    return {
+      items: prev.map((item) => ({ ...item })),
+      added: 0,
+      removed: 0,
+      kept: 0,
+      normalized: 0,
+      warnings: [],
+      refused: "todos must be an explicit array; the current list is unchanged.",
+    };
+  }
+  const seenIds = new Set<string>();
+  const seenRefs = new Set<string>();
+  const seenMatches = new Set<TodoItem>();
+  const planned: Array<{ raw: TodoUpdateEntry; match?: TodoItem; matchedBy?: "id" | "ref" | "text"; text?: string }> = [];
+  for (const raw of incoming) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return {
+        items: prev.map((item) => ({ ...item })),
+        added: 0,
+        removed: 0,
+        kept: 0,
+        normalized: 0,
+        warnings: [],
+        refused: "Every todo update entry must be an object; the current list is unchanged.",
+      };
+    }
+    const rawId = raw.id !== undefined && String(raw.id).trim() ? String(raw.id).trim() : undefined;
+    const rawRef = raw.ref !== undefined && String(raw.ref).trim() ? String(raw.ref).trim() : undefined;
+    const text = normalizeStepText(raw.text ?? "");
+    if (rawId) {
+      if (seenIds.has(rawId)) {
+        return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Duplicate explicit id "${rawId}"; nothing was changed.` };
+      }
+      seenIds.add(rawId);
+      if (!byId.has(rawId)) {
+        return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Unknown explicit id "${rawId}"; read the list and use an existing id or omit id to create a new item. Nothing was changed.` };
+      }
+    }
+    let refMatch: TodoItem | undefined;
+    if (rawRef) {
+      if (seenRefs.has(rawRef)) {
+        return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Duplicate explicit ref "${rawRef}"; nothing was changed.` };
+      }
+      seenRefs.add(rawRef);
+      refMatch = byRef.get(rawRef.toLowerCase());
+      // An empty list has no existing refs: positional refs are creation
+      // hints for the initial batch. Once rows exist, unknown refs remain
+      // atomic refusals rather than silently deleting or adding work.
+      if (!refMatch && prev.length > 0) {
+        const resolved = resolveTodoRef(prev, rawRef);
+        if (!resolved.item || resolved.ambiguous) {
+          return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Unknown or ambiguous explicit ref "${rawRef}"; read the list and use its numeric ref. Nothing was changed.` };
+        }
+        refMatch = resolved.item;
+      }
+    }
+    const idMatch = rawId ? byId.get(rawId) : undefined;
+    if (idMatch && refMatch && idMatch !== refMatch) {
+      return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Conflicting explicit id "${rawId}" and ref "${rawRef}" name different items; nothing was changed.` };
+    }
+    const match = idMatch ?? refMatch ?? (text ? byTextKey.get(todoKey({ text })) : undefined);
+    if (match && seenMatches.has(match)) {
+      return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: `Duplicate entry for "${match.text}"; each item may appear once. Nothing was changed.` };
+    }
+    if (match) seenMatches.add(match);
+    if (!match && !text) {
+      return { items: prev.map((item) => ({ ...item })), added: 0, removed: 0, kept: 0, normalized: 0, warnings: [], refused: "An update entry has no id, ref or text; nothing was changed." };
+    }
+    planned.push({ raw, ...(match ? { match } : {}), ...(rawId ? { matchedBy: "id" as const } : rawRef ? { matchedBy: "ref" as const } : {}), ...(text ? { text } : {}) });
+  }
   const used = new Set<TodoItem>();
   const items: TodoItem[] = [];
   const warnings: string[] = [];
@@ -749,6 +824,11 @@ export function formatTodoNumberedList(
 export interface TodoContextBlockOptions {
   /** Unresolved refs from the previous turn (fed back so the model can fix them). */
   misses?: { refs: string[] };
+  /**
+   * True when these rows are bound to a Director run. A manual `done`/`[DONE]`
+   * is refused for them, so the context must not teach that path.
+   */
+  directorBound?: boolean;
 }
 
 /**
@@ -782,16 +862,28 @@ export function buildTodoContextBlock(
       ? `Current/next: ${todoRef(current)}. ${current.text}`
       : "All steps done.",
     `Remaining:\n${preview}${more}`,
-    `Finish a step → workflow_todo {action:"update", todos:[…COMPLETE LIST…]}, or {action:"done", step:${current ? todoRef(current) : "<N>"}}, or [DONE:${current ? todoRef(current) : "<N>"}].`,
-    `After finishing a step, mark it in the SAME turn. Never leave it unchecked.`,
+    opts?.directorBound === true
+      ? `These milestones are bound to the Director run record: a manual workflow_todo completion is refused. Act on the recorded child decision (or /director skip to close it UNDONE).`
+      : `Finish a step → workflow_todo {action:"update", todos:[…COMPLETE LIST…]}, or {action:"done", step:${current ? todoRef(current) : "<N>"}}, or [DONE:${current ? todoRef(current) : "<N>"}].`,
+    opts?.directorBound === true
+      ? `A milestone closes only through director_accept or director_skip; never mark it done yourself.`
+      : `After finishing a step, mark it in the SAME turn. Never leave it unchecked.`,
     missBlock,
   ]
     .filter(Boolean)
     .join("\n");
 }
 
-/** One-line footer appended to successful mutating tool results. */
-export function buildTodoFooter(items: TodoItem[]): string {
+/**
+ * One-line footer appended to successful mutating tool results.
+ *
+ * `directorBound` suppresses the "call workflow_todo done" nudge: a Director
+ * milestone row is bound to the run record and a manual completion is refused.
+ */
+export function buildTodoFooter(
+  items: TodoItem[],
+  options: { directorBound?: boolean } = {},
+): string {
   const list = items ?? [];
   if (list.length === 0) return "";
   const done = list.filter((t) => isDone(t)).length;
@@ -802,6 +894,9 @@ export function buildTodoFooter(items: TodoItem[]): string {
   if (remaining.length === 0) return "";
   const current =
     list.find((t) => itemStatus(t) === "in_progress") ?? remaining[0];
+  if (options.directorBound === true) {
+    return `[DIRECTOR ${done}/${total}] Milestone ${todoRef(current)} is bound to the Director run record; a manual workflow_todo completion is refused. Act on the recorded child decision (or /director skip to close it UNDONE).`;
+  }
   return `[TODO ${done}/${total} — sync status now: if the step you just worked on (${todoRef(current)}. ${current.text.slice(0, 50)}) is finished, call workflow_todo {action:"done", step:${todoRef(current)}} or [DONE:${todoRef(current)}].]`;
 }
 
@@ -1873,6 +1968,56 @@ export function appendReviewChangelog(
  *
  * FNV-1a over whitespace-normalized text; stable across platforms.
  */
+/**
+ * Exact whole-file provenance (SHA-256), distinct from Review's normalized
+ * display hash. Admission and acceptance compare THIS for the exact bytes.
+ */
+export function exactArtifactHash(text: string): string {
+  return createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
+
+/**
+ * Canonical containment check for a workspace artifact. Both sides are
+ * realpathed (symlinks/junctions resolved) and the target must exist; a
+ * relative target resolves against `cwd`, never the process directory.
+ */
+export function canonicalArtifactWithin(
+  root: string,
+  target: string,
+  cwd: string,
+): { ok: true; path: string } | { ok: false; reason: string } {
+  const resolvedTarget = path.isAbsolute(target)
+    ? target
+    : path.resolve(cwd, target);
+  let canonicalRoot: string;
+  let canonicalTarget: string;
+  try {
+    canonicalRoot = fs.realpathSync.native(path.resolve(root));
+    canonicalTarget = fs.realpathSync.native(resolvedTarget);
+  } catch (error: unknown) {
+    return {
+      ok: false,
+      reason: `the artifact could not be resolved on disk: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    };
+  }
+  const relative = path.relative(canonicalRoot, canonicalTarget);
+  const cmp = (value: string): string =>
+    process.platform === "win32" ? value.toLowerCase() : value;
+  if (
+    relative.startsWith("..") ||
+    path.isAbsolute(relative) ||
+    cmp(relative) === ""
+  ) {
+    return {
+      ok: false,
+      reason: `the artifact ${canonicalTarget} is outside the approved workspace ${canonicalRoot}`,
+    };
+  }
+  return { ok: true, path: canonicalTarget };
+}
+
 export function planHash(planText: string): string {
   const normalized = stripReviewAppendix(planText)
     .replace(/\r\n/g, "\n")

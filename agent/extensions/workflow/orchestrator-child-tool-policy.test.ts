@@ -35,10 +35,15 @@ import {
 } from "./orchestrator-child-contract.ts";
 import {
   createOrchestratorBuildChild,
+  createWorkflowChild,
   orchestratorChildTools,
   resolveOrchestratorChildToolPolicy,
 } from "./orchestrator-child-session.ts";
 import { HOST_REFUSAL_CODES } from "./orchestrator-evidence.ts";
+import {
+  childCapabilities,
+  type WorkflowChildContext,
+} from "./session-lineage.ts";
 import { supportedParentToolSurface } from "./test-support.ts";
 
 const NO_SHELL: OrchestratorChildContract = {
@@ -384,4 +389,48 @@ test("a declared no-shell row exposes disabled-tool facts with stable codes", ()
   });
   assert.ok(ordinary.ok);
   assert.deepEqual(ordinary.selection.disabledFacts, []);
+});
+
+function lineage(
+  role: "planner" | "orchestrator" | "builder",
+): WorkflowChildContext {
+  const caps = childCapabilities(role);
+  return {
+    version: 1,
+    role,
+    depth: role === "builder" ? 2 : 1,
+    mode: caps.mode,
+    mayReview: caps.mayReview,
+    mayOrchestrate: caps.mayOrchestrate,
+    maySpawn: caps.maySpawn,
+    rootSessionId: "root-1",
+    parentSessionId: "root-1",
+    createdAt: 1,
+  };
+}
+
+test("createWorkflowChild: the role entry points refuse before creating anything", async () => {
+  const planner = await createWorkflowChild({
+    role: "planner",
+    lineage: lineage("planner"),
+    cwd: process.cwd(),
+    agentDir: process.cwd(),
+    modelRef: { provider: "p", id: "m" },
+    findModel: () => ({ provider: "p", id: "m" }),
+    selfExtensionPath: "/test/workflow/index.ts",
+  });
+  assert.equal(planner.ok, false);
+  assert.equal(planner.code, "build_tools_unavailable");
+
+  const builder = await createWorkflowChild({
+    role: "builder",
+    lineage: lineage("builder"),
+    cwd: process.cwd(),
+    agentDir: process.cwd(),
+    modelRef: { provider: "p", id: "m" },
+    findModel: () => ({ provider: "p", id: "m" }),
+    selfExtensionPath: "/test/workflow/index.ts",
+  });
+  assert.equal(builder.ok, false);
+  assert.equal(builder.code, "contract_missing");
 });

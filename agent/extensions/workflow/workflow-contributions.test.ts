@@ -967,7 +967,12 @@ test("orchestrator child rows: the run controls are one inline group and no chil
     placement: "inline",
   };
   for (const [id, label, description, args] of [
-    ["orchestrator-pause", "Pause child", "/orchestrator pause", "pause"],
+    [
+      "orchestrator-pause",
+      "Pause run",
+      "Pause the run at the parent (/orchestrator pause)",
+      "pause",
+    ],
     ["orchestrator-abort", "Abort child", "/orchestrator abort", "abort"],
   ] as const) {
     const action = byId.get(id);
@@ -1005,8 +1010,11 @@ test("a paused child publishes the canonical resume command and hint", () => {
   const byId = new Map(contributions.map((entry) => [entry.id, entry]));
   const resume = byId.get("orchestrator-resume");
   assert.ok(resume && resume.kind === "action");
-  assert.equal(resume.label, "Resume child");
-  assert.equal(resume.description, "/orchestrator resume");
+  assert.equal(resume.label, "Resume run");
+  assert.equal(
+    resume.description,
+    "Resume the paused run at the parent (/orchestrator resume)",
+  );
   assert.deepEqual(resume.command, { name: "orchestrator", args: "resume" });
   assert.deepEqual(resume.group, {
     id: "run-controls",
@@ -1021,7 +1029,7 @@ test("a paused child publishes the canonical resume command and hint", () => {
   );
   assert.equal(
     String((byId.get("orchestrator-input-hint") as { text?: string })?.text),
-    "paused — prompts are queued; /orchestrator resume delivers them",
+    "Builder paused — prompts still reach the parent; Resume run (/orchestrator resume) continues the same invocation",
   );
 });
 
@@ -1214,6 +1222,8 @@ async function bootChildHost(
     todos?: Array<{ text: string; completed?: boolean }>;
     terminal?: boolean;
     branch?: Array<{ type: string; customType?: string; data?: unknown }>;
+    parentModel?: { provider: string; id: string };
+    childModelLabel?: string;
   } = {},
 ): Promise<ChildHostBoot> {
   const { default: workflowExtension } = await import("./index.ts");
@@ -1233,6 +1243,7 @@ async function bootChildHost(
   const fake = makeFakeOrchestratorChildFactory({
     holdPrompt: true,
     ...(options.todos ? { todos: options.todos } : {}),
+    ...(options.childModelLabel ? { modelLabel: options.childModelLabel } : {}),
   });
   const { sdk } = fakeSdk({ pass1: submitThenFinish("# Plan: x") });
   const envelopes: ChildHostBoot["envelopes"] = [];
@@ -1257,6 +1268,9 @@ async function bootChildHost(
     isTerminalHost: () => options.terminal === true,
   } as never);
   const made = makeFakeCtx({ cwd, hasUI: true, branch: options.branch ?? [] });
+  if (options.parentModel) {
+    (made.ctx as any).model = options.parentModel;
+  }
   await pi.emit("session_start", { reason: "startup" }, made.ctx);
   return {
     pi,
@@ -1322,7 +1336,7 @@ test("desktop: the live child hint is published as the working message and clear
     // exact 0.14.0 pause/abort hints.
     const live = b.made.workingMessages.at(-1);
     assert.equal(typeof live, "string");
-    assert.match(String(live), /^Working · /);
+    assert.match(String(live), /^Builder working · /);
     assert.match(String(live), /\/orchestrator pause/);
     assert.match(String(live), /\/orchestrator abort/);
     assert.ok(
@@ -1335,7 +1349,7 @@ test("desktop: the live child hint is published as the working message and clear
     await b.pi.commands.orchestrator.handler("pause", b.ctx);
     await lifecycleTicks();
     const paused = b.made.workingMessages.at(-1);
-    assert.match(String(paused), /^Paused · /);
+    assert.match(String(paused), /^Orchestrator ready · Builder paused · /);
     assert.match(String(paused), /\/orchestrator resume/);
     assert.match(String(paused), /\/orchestrator abort/);
 
@@ -1349,7 +1363,7 @@ test("desktop: the live child hint is published as the working message and clear
     b.fake.created[0]?.settle("row one done");
     await lifecycleTicks();
     const reportReady = b.made.workingMessages.at(-1);
-    assert.match(String(reportReady), /^Report ready · warm child retained/);
+    assert.match(String(reportReady), /^Orchestrator ready · Report ready · warm child retained/);
     assert.match(String(reportReady), /\/orchestrator resume/);
     assert.match(String(reportReady), /\/orchestrator retry/);
     assert.ok(
@@ -1424,15 +1438,16 @@ async function retainReport(b: ChildHostBoot): Promise<void> {
   await lifecycleTicks();
 }
 
-test("desktop: a busy parent marks the retained report Working and restores it at settle", async () => {
+test("desktop: a busy parent leaves the host busy row alone and restores guidance at settle", async () => {
   const b = await bootChildHost();
   try {
     await retainReport(b);
     const idle = b.made.workingMessages.at(-1);
-    assert.match(String(idle), /^Report ready · warm child retained/);
-    assert.doesNotMatch(String(idle), /^Working/);
+    assert.match(String(idle), /^Orchestrator ready · Report ready · warm child retained/);
+    assert.doesNotMatch(String(idle), /working/);
 
-    // The parent starts a turn on the report: Pi's custom report wake.
+    // The parent starts a turn on the report: Pi's custom report wake. The host
+    // owns its busy row now; Workflow must not overwrite it with guidance.
     b.made.setIdle(false);
     await b.pi.emit(
       "before_agent_start",
@@ -1445,31 +1460,25 @@ test("desktop: a busy parent marks the retained report Working and restores it a
       },
       b.ctx,
     );
-    const active = b.made.workingMessages.at(-1);
-    assert.match(
-      String(active),
-      /^Working · Report ready · warm child retained/,
+    assert.equal(
+      b.made.workingMessages.at(-1),
+      undefined,
+      "the owned idle guidance is cleared and the host busy row stays authoritative",
     );
-    assert.match(
-      String(active),
-      /\/orchestrator resume to repair on the warm session/,
-    );
-    assert.match(String(active), /\/orchestrator retry starts a fresh child/);
 
     // `agent_end` is NOT idle: Pi may still retry, compact or continue.
     await b.pi.emit("agent_end", {}, b.ctx);
-    assert.match(
-      String(b.made.workingMessages.at(-1)),
-      /^Working · Report ready/,
-      "agent_end must not drop the working prefix",
+    assert.equal(
+      b.made.workingMessages.at(-1),
+      undefined,
+      "agent_end must not write a busy guidance message",
     );
 
     // Final settlement restores the idle report hint.
     b.made.setIdle(true);
     await b.pi.emit("agent_settled", { aborted: false }, b.ctx);
     const settled = b.made.workingMessages.at(-1);
-    assert.match(String(settled), /^Report ready · warm child retained/);
-    assert.doesNotMatch(String(settled), /^Working/);
+    assert.match(String(settled), /^Orchestrator ready · Report ready · warm child retained/);
   } finally {
     await b.cleanup();
   }
@@ -1520,7 +1529,11 @@ test("desktop: releasing the retained child while the parent works clears the st
       },
       b.ctx,
     );
-    assert.match(String(b.made.workingMessages.at(-1)), /^Working · Report ready/);
+    assert.equal(
+      b.made.workingMessages.at(-1),
+      undefined,
+      "the host busy row is not replaced while the parent works",
+    );
 
     // Release the warm child while the parent still owns a busy turn.
     await b.pi.commands.orchestrator.handler("abort", b.ctx);
@@ -1528,7 +1541,7 @@ test("desktop: releasing the retained child while the parent works clears the st
     assert.equal(
       b.made.workingMessages.at(-1),
       undefined,
-      "the released report hint is cleared; the host keeps its own busy row",
+      "the released report hint does not write the host's busy row",
     );
   } finally {
     await b.cleanup();
@@ -1539,25 +1552,16 @@ test("desktop: session shutdown clears an owned working message", async () => {
   const b = await bootChildHost();
   try {
     await retainReport(b);
-    b.made.setIdle(false);
-    await b.pi.emit(
-      "before_agent_start",
-      {
-        messageType: "custom",
-        message: {
-          customType: "workflow-orchestrator-report",
-          content: "report",
-        },
-      },
-      b.ctx,
+    assert.match(
+      String(b.made.workingMessages.at(-1)),
+      /^Orchestrator ready · Report ready/,
     );
-    assert.match(String(b.made.workingMessages.at(-1)), /^Working · Report ready/);
 
     await b.pi.emit("session_shutdown", { reason: "quit" }, b.ctx);
     assert.equal(
       b.made.workingMessages.at(-1),
       undefined,
-      "a rebind/shutdown must not leave a dead Working line behind",
+      "a rebind/shutdown must not leave a dead guidance line behind",
     );
   } finally {
     await b.cleanup();
@@ -1606,16 +1610,16 @@ test("terminal: the editor border marks a busy parent's retained report at every
     );
 
     const wide = String((editor as any).renderTopBorder(160, 0));
-    assert.match(wide, /Working · Report ready · warm child retained/);
+    assert.match(wide, /Orchestrator working · Report ready · warm child retained/);
     assert.match(wide, /\/orchestrator retry starts a fresh child/);
 
     const narrow = String((editor as any).renderTopBorder(40, 0));
-    assert.match(narrow, /Working · Report ready · warm/);
+    assert.match(narrow, /Orchestrator working · Report ready/);
     assert.doesNotMatch(narrow, /retry starts a fresh child/);
     assert.ok(visibleWidth(narrow) <= 40);
 
     const minimal = String((editor as any).renderTopBorder(24, 0));
-    assert.match(minimal, /Working/, "the state survives the narrowest fit");
+    assert.match(minimal, /Orchestrator working/, "the actor survives the narrowest fit");
     assert.ok(visibleWidth(minimal) <= 24);
   } finally {
     await b.cleanup();
@@ -1628,7 +1632,7 @@ test("terminal: the no-editor widget switches idle → Working → idle without 
     // Never create the editor: the extension's compatibility widget is the
     // only Terminal surface in this case.
     await retainReport(b);
-    assert.match(activityWidgetText(b), /^Report ready · warm child retained/);
+    assert.match(activityWidgetText(b), /^Orchestrator ready · Report ready · warm child retained/);
 
     b.made.setIdle(false);
     await b.pi.emit(
@@ -1642,17 +1646,152 @@ test("terminal: the no-editor widget switches idle → Working → idle without 
       },
       b.ctx,
     );
-    assert.match(activityWidgetText(b), /^Working · Report ready/);
+    assert.match(activityWidgetText(b), /^Orchestrator working · Report ready/);
 
     b.made.setIdle(true);
     await b.pi.emit("agent_settled", { aborted: false }, b.ctx);
-    assert.match(activityWidgetText(b), /^Report ready · warm child retained/);
+    assert.match(activityWidgetText(b), /^Orchestrator ready · Report ready · warm child retained/);
 
     assert.equal(
       b.made.workingMessages.length,
       0,
       "the Terminal widget path must not claim the native working-message channel",
     );
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("terminal: A-abort and B-pause reveal root activity with a simulated host spinner", async () => {
+  const b = await bootChildHost({ terminal: true });
+  try {
+    await b.pi.commands.orchestrator.handler("", b.ctx);
+    await callHostTool(b, "orchestrator_start", { title: "Activity", steps: ["Row one"] });
+    await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const first = b.fake.created[0];
+    assert.ok(first);
+    await b.pi.commands.orchestrator.handler("abort", b.ctx);
+    await lifecycleTicks();
+    const editor = b.made.createEditor();
+    assert.ok(editor);
+    editor.setWorkingStatusIndicator({
+      kind: "working",
+      renderSpinnerInBorder: () => "⠋",
+      renderInBorder: () => "⠋ working",
+      dispose: () => {},
+    } as never);
+    const widths = [138, 80, 40, 24];
+    const frames = () =>
+      widths.map((width) => String((editor as any).renderTopBorder(width, 0)));
+    const idle = frames();
+    idle.forEach((frame, index) => {
+      if (widths[index] === 24) assert.match(frame, /Orchestrator ready/);
+      else assert.match(frame, /Orchestrator ready · Builder aborted/);
+      assert.doesNotMatch(frame, /⠋/);
+    });
+    b.made.setIdle(false);
+    await b.pi.emit("before_agent_start", { messageType: "user", prompt: "what happened?" }, b.ctx);
+    const active = frames();
+    active.forEach((frame, index) => {
+      assert.match(frame, /⠋/);
+      if (widths[index] !== 24) assert.match(frame, /Orchestrator working · Builder aborted/);
+      assert.notEqual(frame, idle[index]);
+      assert.ok(visibleWidth(frame) <= widths[index]);
+    });
+    b.made.setIdle(true);
+    await b.pi.emit("agent_settled", { aborted: false }, b.ctx);
+    assert.deepEqual(frames(), idle);
+
+    // B warm pause after A's abort report remains on the row: exact identity
+    // must show the paused Builder, never A's historical report.
+    const retried = await callHostTool(b, "orchestrator_retry", {
+      rowRef: "1",
+      instructions: "Continue row one.",
+    });
+    assert.equal(retried.details.code, undefined, retried.text);
+    const second = b.fake.created[1];
+    assert.ok(second, "fresh retry created Builder B");
+    await b.pi.commands.orchestrator.handler("pause", b.ctx);
+    await lifecycleTicks();
+    const pausedFrames = frames();
+    pausedFrames.forEach((frame, index) => {
+      if (widths[index] === 24) assert.match(frame, /Orchestrator ready/);
+      else assert.match(frame, /Orchestrator ready · Builder paused/);
+      assert.doesNotMatch(frame, /Report ready/);
+    });
+  } finally {
+    await b.cleanup();
+  }
+});
+
+test("Q outage: a shared failed route suppresses automatic parent wakes and fresh retries", async () => {
+  const b = await bootChildHost({
+    parentModel: { provider: "ai-z8", id: "mistral-5-nano" },
+    childModelLabel: "ai-z8/mistral-5-nano",
+  });
+  try {
+    await b.pi.commands.orchestrator.handler("", b.ctx);
+    await callHostTool(b, "orchestrator_start", { title: "Q outage", steps: ["Row one"] });
+    await callHostTool(b, "orchestrator_dispatch", { rowRef: "1", instructions: "Do row one." });
+    const child = b.fake.created[0];
+    assert.ok(child);
+    const requestedRoute = b.fake.modelRefs[0];
+    assert.ok(requestedRoute, "the Builder launch recorded its route");
+    (b.ctx as any).model = {
+      provider: requestedRoute.provider,
+      id: requestedRoute.id,
+    };
+    const routeLabel = `${requestedRoute.provider}/${requestedRoute.id}`;
+    const sentBefore = b.pi.sent.length;
+    const noticesBefore = b.made.notifies.length;
+    // Error-only assistant message + settlement (no auto_retry_end): must fail
+    // once, persist the failure, and never become a settled report.
+    child.emit({
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "error",
+        errorMessage: "HTTP 503 service unavailable (unreconciled_job)",
+      },
+    });
+    child.emit({
+      type: "agent_end",
+      messages: [
+        {
+          role: "assistant",
+          stopReason: "error",
+          errorMessage: "HTTP 503 service unavailable (unreconciled_job)",
+        },
+      ],
+    });
+    child.emit({ type: "agent_settled" });
+    await lifecycleTicks();
+    const run = b.envelopes.length >= 0 ? undefined : undefined;
+    void run;
+    const status = await callHostTool(b, "orchestrator_status", {});
+    assert.match(status.text, /Provider unavailable \(503\)|503 service unavailable/);
+    assert.ok(status.text.includes(`Parent provider/model: ${routeLabel}`));
+    assert.ok(status.text.includes(`Builder provider/model: ${routeLabel}`));
+    assert.match(status.text, /Automatic parent wake: parked/);
+    assert.equal(
+      b.pi.sent.length,
+      sentBefore,
+      "automatic model wake is suppressed on the shared failed route",
+    );
+    const notices = b.made.notifies.slice(noticesBefore).map((n) => n.message);
+    assert.ok(notices.some((message) => /Builder provider failed/.test(message)));
+    assert.ok(notices.some((message) => /3\/5 rounds used|1\/5 rounds used|5 rounds|rounds used/.test(message)));
+    assert.ok(notices.every((message) => message.length < 500), "bounded notice");
+    const retry = await callHostTool(b, "orchestrator_retry", {
+      rowRef: "1",
+      instructions: "Repeat the same failed request.",
+    });
+    assert.match(String(retry.details.code ?? ""), /^provider_/);
+    assert.equal(b.fake.created.length, 1, "no repetitive fresh launch on the failed route");
+    const afterTicks = b.made.notifies.length;
+    await lifecycleTicks();
+    assert.equal(b.made.notifies.length, afterTicks, "no repeated notice or wake on redraw/tick");
+    assert.equal(b.pi.sent.length, sentBefore);
   } finally {
     await b.cleanup();
   }

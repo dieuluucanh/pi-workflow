@@ -30,6 +30,7 @@ import {
   type RolePolicy,
   type WorkflowRole,
 } from "./permissions.ts";
+import type { SessionRole } from "./session-lineage.ts";
 import {
   FILE_WRITE_TOOLS,
   SHELL_TOOLS,
@@ -56,6 +57,9 @@ const ROLE_AUTHORITY: Record<WorkflowRole, number> = {
   // convention, so it must not be narrowed like the read-only roles.
   orchestrator: 2,
   builder: 2,
+  // Bound Director execution is read-only coordination. It cannot widen to
+  // Orchestrator/Builder authority through a narrowing request.
+  director: 1,
 };
 
 export function roleAuthority(role: WorkflowRole): number {
@@ -64,6 +68,9 @@ export function roleAuthority(role: WorkflowRole): number {
 
 /** True when `requested` is no stronger than `current`. */
 export function canNarrowRole(current: WorkflowRole, requested: WorkflowRole): boolean {
+  // Director identity is reserved for the root coordination surface; another
+  // role cannot acquire it as a narrowing side effect.
+  if (requested === "director") return current === "director";
   return roleAuthority(requested) <= roleAuthority(current);
 }
 
@@ -73,9 +80,9 @@ export interface PolicyInputs {
   /** `PI_WORKFLOW_ROLE` for a spawned subagent, if any. */
   envRole?: unknown;
   /** The live workflow mode (`null` = Default). */
-  workflowMode?: "plan" | "build" | "orchestrator" | null;
-  /** True inside a validated in-process Orchestrator child (marker wins). */
-  childBuild?: boolean;
+  workflowMode?: "plan" | "build" | "orchestrator" | "director" | null;
+  /** The validated in-process child role (marker wins). */
+  childRole?: SessionRole;
   folder: FolderPolicyConfig;
   write: WritePolicyConfig;
   shellLimits?: ShellLimits;
@@ -100,8 +107,8 @@ export interface PolicySnapshot {
  */
 export function resolveRolePolicy(inputs: {
   envRole?: unknown;
-  workflowMode?: "plan" | "build" | "orchestrator" | null;
-  childBuild?: boolean;
+  workflowMode?: "plan" | "build" | "orchestrator" | "director" | null;
+  childRole?: SessionRole;
 }): {
   role: WorkflowRole | undefined;
   policy: RolePolicy | undefined;
@@ -111,7 +118,7 @@ export function resolveRolePolicy(inputs: {
   const role = resolveSessionRole({
     envRole: inputs.envRole,
     workflowMode: inputs.workflowMode ?? null,
-    ...(inputs.childBuild === undefined ? {} : { childBuild: inputs.childBuild }),
+    ...(inputs.childRole === undefined ? {} : { childRole: inputs.childRole }),
   });
   const policy = role ? policyForRole(role) : undefined;
   return {
@@ -131,7 +138,7 @@ export function resolvePolicySnapshot(inputs: PolicyInputs): PolicySnapshot {
   const role = resolveSessionRole({
     envRole: inputs.envRole,
     workflowMode: inputs.workflowMode ?? null,
-    ...(inputs.childBuild === undefined ? {} : { childBuild: inputs.childBuild }),
+    ...(inputs.childRole === undefined ? {} : { childRole: inputs.childRole }),
   });
   const policy = role ? policyForRole(role) : undefined;
   return {

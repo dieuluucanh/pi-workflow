@@ -35,8 +35,14 @@ import {
   STATUS_DETAIL_MAX_PAGE,
   STATUS_DETAIL_MAX_PAGE_SIZE,
 } from "./orchestrator-status.ts";
+import {
+  compareVerificationObligations,
+  extractVerificationObligations,
+  restoreVerificationObligationContract,
+  type VerificationObligationContract,
+} from "./orchestrator-obligations.ts";
 
-export const TOOL_ADAPTER_SCHEMA_VERSION = 8 as const;
+export const TOOL_ADAPTER_SCHEMA_VERSION = 9 as const;
 export const MAX_TOOL_TEXT = 2_000;
 const MAX_ABORT_REASON_CHARS = 500;
 const MAX_ACCEPT_EVIDENCE_CHARS = 2_000;
@@ -65,6 +71,12 @@ export interface SkipRequest {
   reason: string;
   remainingChecks?: string[];
 }
+
+import {
+  parseAcceptanceManifest,
+  validateAcceptanceManifestRoster,
+  type AcceptanceManifest,
+} from "./acceptance-manifest.ts";
 
 export interface ParentToolPorts {
   /** The model-driven run record, when one is bound. */
@@ -101,6 +113,7 @@ export interface ParentToolPorts {
     title?: string;
     steps?: readonly OrchestratorRunStep[];
     workspaces?: readonly WorkspaceDeclarationInput[];
+    acceptanceManifest?: AcceptanceManifest;
   }) => Promise<
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
@@ -136,6 +149,25 @@ export interface ParentToolPorts {
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
+  /** Parent-only run-level resume through the shared checked operation. */
+  resumeRun?: (input: {
+    expectedRunId?: string;
+    pauseId?: string;
+    note?: string;
+  }) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
+  /** Parent-selected scoped instruction to the current Builder. */
+  steer?: (input: {
+    text: string;
+    expectedRunId?: string;
+    rowRef?: string;
+    expectedAttemptId?: string;
+  }) => Promise<
+    | { ok: true; text: string; details: Record<string, unknown> }
+    | { ok: false; code: string; text: string }
+  >;
   /** Recheck/clear a hold; never starts a child, accepts or spends a round. */
   resumeRow?: (input: {
     rowRef: string;
@@ -165,6 +197,14 @@ export interface ParentToolPorts {
     | { ok: true; text: string; details: Record<string, unknown> }
     | { ok: false; code: string; text: string }
   >;
+  /**
+   * Durable store for pending reviewed verification obligations (survives
+   * rejected starts, reload and recovery). Optional for pure unit harnesses.
+   */
+  obligations?: {
+    load?: () => unknown;
+    save?: (value: unknown) => void;
+  };
   now?: () => number;
   /** Why this session may not orchestrate right now. */
   eligible?: () => string | undefined;
@@ -282,14 +322,14 @@ function normalizeToolRequiredGit(
   return { branch, firstParent, source };
 }
 
-/** `dependsOn` accepts only earlier numeric row refs (1..index). */
+/** Keep every declared prerequisite so ledger validation can reject an invalid edge. */
 function normalizeStepDependsOn(record: Record<string, unknown>): string[] {
   if (!Array.isArray(record.dependsOn)) return [];
   return [
     ...new Set(
       record.dependsOn
         .map((ref) => String(ref ?? "").trim())
-        .filter((ref) => /^\d+$/.test(ref) && Number(ref) > 0),
+        .filter((ref) => ref.length > 0),
     ),
   ];
 }
@@ -330,9 +370,7 @@ export function normalizeToolSteps(raw: unknown): OrchestratorRunStep[] | undefi
       ? normalizeOrchestratorChildContract(record)
       : undefined;
     const acceptance = normalizeToolAcceptance(record.acceptance);
-    const dependsOn = normalizeStepDependsOn(record).filter(
-      (ref) => Number(ref) <= index,
-    );
+    const dependsOn = normalizeStepDependsOn(record);
     const requiredGit = normalizeToolRequiredGit(record.requiredGit);
     steps.push({
       text,
@@ -445,7 +483,76 @@ export function acceptanceReviewsInputError(raw: unknown): string | undefined {
   return undefined;
 }
 
+function recordPendingObligations(
+  current: VerificationObligationContract | undefined,
+  input: {
+    steps: unknown;
+    planPath?: string;
+    title?: string;
+    now: number;
+  },
+): VerificationObligationContract | undefined {
+  const proposal = extractVerificationObligations(input.steps, {
+    ...(input.planPath ? { planPath: input.planPath } : {}),
+    ...(input.title ? { title: input.title } : {}),
+    now: input.now,
+  });
+  if (!proposal.contract) {
+    // A structurally unreadable check can still require that a machine check
+    // exists for its criterion; preserve the previous binding rather than
+    // dropping proof because the latest proposal was malformed.
+    return current;
+  }
+  if (!current) return proposal.contract;
+  // Merge only missing obligations; never let a rejected proposal replace or
+  // weaken an already-bound check.
+  const mergedSteps = current.steps.map((step) => ({ ...step, obligations: [...step.obligations] }));
+  const findStep = (stepText: string) =>
+    mergedSteps.find((step) => step.stepText === stepText);
+  for (const proposedStep of proposal.contract.steps) {
+    let target = findStep(proposedStep.stepText);
+    if (!target) {
+      target = { ...proposedStep, obligations: [...proposedStep.obligations] };
+      mergedSteps.push(target);
+      continue;
+    }
+    for (const obligation of proposedStep.obligations) {
+      if (
+        !target.obligations.some(
+          (item) => item.criterionId === obligation.criterionId,
+        )
+      ) {
+        target.obligations.push(obligation);
+      }
+    }
+  }
+  const body = {
+    version: current.version,
+    ...(current.planPath ? { planPath: current.planPath } : {}),
+    ...(current.planDigest ? { planDigest: current.planDigest } : {}),
+    ...(current.title ? { title: current.title } : {}),
+    steps: mergedSteps,
+  };
+  const changed = JSON.stringify(mergedSteps) !== JSON.stringify(current.steps);
+  return changed
+    ? { ...body, contractId: `${current.contractId}:merged:${mergedSteps.length}`, createdAt: current.createdAt }
+    : current;
+}
+
 export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRuntime {
+  let pendingObligationContract: VerificationObligationContract | undefined =
+    restoreVerificationObligationContract(ports.obligations?.load?.());
+  const savePending = (next: VerificationObligationContract | undefined): void => {
+    const changed =
+      JSON.stringify(next ?? null) !== JSON.stringify(pendingObligationContract ?? null);
+    pendingObligationContract = next;
+    if (!changed) return;
+    try {
+      ports.obligations?.save?.(next ?? null);
+    } catch {
+      /* persistence failure is surfaced by the next admission, not swallowed as success */
+    }
+  };
   const runtime: ParentToolRuntime = {
     async call(name, params) {
       const input = asParams(params);
@@ -457,21 +564,130 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
             ? { ok: false, tool: name, code: "unavailable", text: blocked }
             : { ok: false, tool: name, code: blocked.code, text: blocked.text };
         }
+        const planPath =
+          typeof input.planPath === "string" && input.planPath.trim()
+            ? input.planPath.trim()
+            : undefined;
+        const title =
+          typeof input.title === "string" && input.title.trim()
+            ? input.title.trim()
+            : undefined;
+        // Validate structural shape first so an unsupported/malformed check is
+        // refused as invalid (never silently accepted as review-only), while
+        // still retaining its machine obligation intent for the next proposal.
         const contractError = toolStepsInputError(input.steps);
         if (contractError) {
-          return { ok: false, tool: name, code: "invalid", text: contractError };
+          // Preserve the attempted machine obligations so a later proposal
+          // cannot silently remove or substitute them.
+          savePending(
+            recordPendingObligations(pendingObligationContract, {
+              steps: input.steps,
+              ...(planPath ? { planPath } : {}),
+              ...(title ? { title } : {}),
+              now: ports.now?.() ?? Date.now(),
+            }),
+          );
+          const missingTool = /names \`([^\`]+)\`, which is not an executable command on this host/.exec(
+            contractError,
+          );
+          const code =
+            missingTool && missingTool[1] && !missingTool[1].startsWith("-")
+              ? "unavailable_tool"
+              : "invalid";
+          return {
+            ok: false,
+            tool: name,
+            code,
+            text:
+              code === "unavailable_tool"
+                ? `Required verification tool is unavailable on this host: ${contractError}`
+                : contractError,
+          };
+        }
+        if (pendingObligationContract !== undefined) {
+          const proposal = extractVerificationObligations(input.steps, {
+            ...(planPath ? { planPath } : {}),
+            ...(title ? { title } : {}),
+            now: ports.now?.() ?? Date.now(),
+          });
+          const comparison = compareVerificationObligations(
+            pendingObligationContract,
+            proposal,
+            planPath ? { planPath } : {},
+          );
+          if (!comparison.ok) {
+            return {
+              ok: false,
+              tool: name,
+              code: comparison.code,
+              text: comparison.message,
+            };
+          }
+          if (comparison.scopeReset) {
+            // A different explicit reviewed plan starts a new independent
+            // contract; the old rejected proposal does not govern it.
+            savePending(undefined);
+          }
+        }
+        // Bind the canonical obligation contract before any start effect. A
+        // failed start for another reason still retains it for recovery.
+        const proposal = extractVerificationObligations(input.steps, {
+          ...(planPath ? { planPath } : {}),
+          ...(title ? { title } : {}),
+          now: ports.now?.() ?? Date.now(),
+        });
+        if (proposal.malformedCriteria.length > 0) {
+          const first = proposal.malformedCriteria[0]!;
+          return {
+            ok: false,
+            tool: name,
+            code: "obligation_changed",
+            text: `The machine check for "${first.criterionText.slice(0, 120)}" on step "${first.stepText.slice(0, 80)}" is malformed; nothing was started.`,
+          };
+        }
+        if (proposal.contract !== undefined && pendingObligationContract === undefined) {
+          savePending(proposal.contract);
         }
         const workspaces = asWorkspaces(input.workspaces);
         const steps = normalizeToolSteps(input.steps);
+        let acceptanceManifest: AcceptanceManifest | undefined;
+        if (input.acceptanceManifest !== undefined) {
+          const parsedManifest = parseAcceptanceManifest(input.acceptanceManifest);
+          if (!parsedManifest.ok) {
+            return { ok: false, tool: name, code: "invalid_manifest", text: parsedManifest.reason };
+          }
+          acceptanceManifest = parsedManifest.value;
+          if (steps) {
+            const roster = validateAcceptanceManifestRoster(acceptanceManifest, steps);
+            if (!roster.ok) {
+              return { ok: false, tool: name, code: "manifest_roster_mismatch", text: roster.reason };
+            }
+          }
+        }
         const started = await ports.start({
-          ...(typeof input.planPath === "string" ? { planPath: input.planPath } : {}),
-          ...(typeof input.title === "string" ? { title: input.title } : {}),
+          ...(planPath !== undefined ? { planPath } : {}),
+          ...(title !== undefined ? { title } : {}),
           ...(workspaces ? { workspaces } : {}),
           ...(steps ? { steps } : {}),
+          ...(acceptanceManifest ? { acceptanceManifest } : {}),
         });
-        return started.ok
-          ? { ok: true, tool: name, text: started.text, details: started.details }
-          : { ok: false, tool: name, code: started.code, text: started.text };
+        if (started.ok) {
+          savePending(undefined);
+          return { ok: true, tool: name, text: started.text, details: started.details };
+        }
+        // A valid proposal that failed start for an admission reason keeps its
+        // obligations bound for the corrected retry.
+        if (proposal.contract !== undefined) {
+          savePending(
+            recordPendingObligations(pendingObligationContract, {
+              steps: input.steps,
+              ...(planPath ? { planPath } : {}),
+              ...(title ? { title } : {}),
+              now: ports.now?.() ?? Date.now(),
+            }) ?? proposal.contract,
+          );
+        }
+        return { ok: false, tool: name, code: started.code, text: started.text };
       }
 
       const blocked = ports.eligible?.();
@@ -800,6 +1016,14 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
         if (!rowRef) {
           return { ok: false, tool: name, code: "invalid", text: "orchestrator_resume_row requires `rowRef`." };
         }
+        if (!expectedHoldId) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_resume_row requires the exact `expectedHoldId` from orchestrator_status; nothing changed.",
+          };
+        }
         if (
           typeof expectedRevision !== "number" ||
           !Number.isSafeInteger(expectedRevision) ||
@@ -998,6 +1222,104 @@ export function createParentToolRuntime(ports: ParentToolPorts): ParentToolRunti
               code: aborted.code,
               text: aborted.text,
             };
+      }
+
+      if (name === "orchestrator_resume") {
+        const resumeRun = ports.resumeRun;
+        if (!resumeRun) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The parent run-resume operation is not bound in this session; nothing changed.",
+          };
+        }
+        const expectedRunId =
+          typeof input.expectedRunId === "string" ? input.expectedRunId.trim() : "";
+        if (!expectedRunId) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_resume requires expectedRunId from orchestrator_status.",
+          };
+        }
+        const pauseId =
+          typeof input.expectedPauseId === "string"
+            ? input.expectedPauseId.trim()
+            : undefined;
+        const note =
+          typeof input.note === "string" ? input.note.trim() : undefined;
+        if (note !== undefined && note.length > 4_000) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_resume note is bounded to 4000 characters; nothing changed.",
+          };
+        }
+        const outcome = await resumeRun({
+          expectedRunId,
+          ...(pauseId ? { pauseId } : {}),
+          ...(note ? { note } : {}),
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
+      }
+
+      if (name === "orchestrator_steer") {
+        const steer = ports.steer;
+        if (!steer) {
+          return {
+            ok: false,
+            tool: name,
+            code: "unavailable",
+            text: "The parent steering operation is not bound in this session; nothing was sent.",
+          };
+        }
+        const expectedRunId =
+          typeof input.expectedRunId === "string" ? input.expectedRunId.trim() : "";
+        const text = typeof input.text === "string" ? input.text.trim() : "";
+        if (!expectedRunId) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_steer requires expectedRunId from orchestrator_status.",
+          };
+        }
+        if (!text) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_steer requires a bounded task-specific instruction.",
+          };
+        }
+        if (text.length > 4_000) {
+          return {
+            ok: false,
+            tool: name,
+            code: "invalid",
+            text: "orchestrator_steer text is bounded to 4000 characters; nothing was sent.",
+          };
+        }
+        const rowRef =
+          typeof input.rowRef === "string" ? input.rowRef.trim() : undefined;
+        const expectedAttemptId =
+          typeof input.expectedAttemptId === "string"
+            ? input.expectedAttemptId.trim()
+            : undefined;
+        const outcome = await steer({
+          text,
+          expectedRunId,
+          ...(rowRef ? { rowRef } : {}),
+          ...(expectedAttemptId ? { expectedAttemptId } : {}),
+        });
+        return outcome.ok
+          ? { ok: true, tool: name, text: outcome.text, details: outcome.details }
+          : { ok: false, tool: name, code: outcome.code, text: outcome.text };
       }
 
       const run = ports.run();

@@ -51,6 +51,18 @@ test("role resolution: env wins, then mode, then unrestricted", () => {
   assert.equal(resolveRolePolicy({ envRole: "root", workflowMode: null }).role, undefined);
 });
 
+test("snapshot: bound Director execution cannot widen to Builder authority", () => {
+  const director = resolvePolicySnapshot({
+    workflowMode: "director",
+    folder,
+    write,
+    shellLimits,
+  });
+  assert.equal(director.role, "director");
+  assert.equal(director.commandClass, "read-only");
+  assert.equal(director.canWrite, false);
+});
+
 test("snapshot: a normal session is unrestricted; a role carries its policy", () => {
   const normal = snapshot(null);
   assert.equal(normal.role, undefined);
@@ -73,6 +85,10 @@ test("narrowing: a role may only weaken", () => {
   assert.equal(canNarrowRole("builder", "reviewer"), true);
   assert.equal(canNarrowRole("explorer", "builder"), false);
   assert.equal(canNarrowRole("reviewer", "planner"), true, "same authority tier");
+  assert.equal(roleAuthority("director"), 1);
+  assert.equal(canNarrowRole("director", "orchestrator"), false);
+  assert.equal(canNarrowRole("director", "planner"), true);
+  assert.equal(canNarrowRole("orchestrator", "director"), false);
 
   const builder = snapshot("build");
   const narrowed = narrowPolicy(builder, { role: "explorer" });

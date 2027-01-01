@@ -29,6 +29,12 @@
  * Type-only imports: this module stays testable without a host or filesystem.
  */
 
+import {
+  canonicalRosterIdentity,
+  validateRosterProposal,
+} from "./director-start.ts";
+import { planHash } from "./utils.ts";
+
 export const HANDOFF_DECISION_VERSION = 3 as const;
 /** The version that carried recommendation fields; still readable. */
 export const HANDOFF_DECISION_VERSION_V2 = 2 as const;
@@ -36,11 +42,12 @@ export const HANDOFF_DECISION_VERSION_V2 = 2 as const;
 export const HANDOFF_DECISION_VERSION_LEGACY = 1 as const;
 
 /** Where an approved plan executes. Mirrors `handoff-config.ts`. */
-export type HandoffDestination = "orchestrator" | "build";
+export type HandoffDestination = "orchestrator" | "build" | "director";
 
 export const HANDOFF_DESTINATIONS: readonly HandoffDestination[] = [
   "orchestrator",
   "build",
+  "director",
 ];
 
 /**
@@ -69,7 +76,13 @@ export type HandoffPresenter = "browser" | "native";
 export type HandoffApprovalVia = "native" | "browser" | "recovery" | "command";
 
 /** Why the execution destination was selected. */
-export type HandoffSelectionVia = "native" | "command";
+export type HandoffSelectionVia = "native" | "command" | "approval";
+
+/**
+ * Proven authoring origin. Only a decision created while the Director was
+ * authoring a roadmap carries it; a filename or a stale intent is not enough.
+ */
+export type HandoffOrigin = "director";
 
 export interface HandoffApprovalReceipt {
   at: number;
@@ -99,12 +112,32 @@ export interface HandoffRouteReceipt {
   uncertain?: boolean;
 }
 
-export type HandoffRouteKind = "direct-build" | "orchestrator-start" | "orchestrator-prepare";
+export type HandoffRouteKind =
+  | "direct-build"
+  | "orchestrator-start"
+  | "orchestrator-prepare"
+  | "director-start";
 
 export type HandoffRoute =
   | { kind: "direct-build"; planPath: string; decisionId: string; feedback?: string }
   | { kind: "orchestrator-start"; planPath: string; decisionId: string; runHint: string }
-  | { kind: "orchestrator-prepare"; planPath: string; decisionId: string; runHint: string };
+  | { kind: "orchestrator-prepare"; planPath: string; decisionId: string; runHint: string }
+  | { kind: "director-start"; planPath: string; decisionId: string };
+
+/**
+ * The ordered milestone roster proposed beside the plan body at authoring
+ * time. It carries no executable authority: it is bound to the exact body
+ * bytes and can only be used after the human approves the pair.
+ */
+export interface HandoffDirectorRoster {
+  version: 1;
+  /** sha256 of the ordered, normalized material fields. */
+  rosterSha256: string;
+  /** `planHash` of the exact plan/roadmap bytes it was proposed beside. */
+  bodyHash: string;
+  count: number;
+  milestones: Array<{ text: string; notes?: string }>;
+}
 
 export interface HandoffDecision {
   version: typeof HANDOFF_DECISION_VERSION;
@@ -112,6 +145,8 @@ export interface HandoffDecision {
   planPath: string;
   /** Digest of the exact plan content the user was shown. */
   planHash: string;
+  /** The roster proposed beside that exact body, when authored. */
+  roster?: HandoffDirectorRoster;
   /** Session/branch identity the decision belongs to. */
   sessionRef: string;
   reviewCycleId: number;
@@ -132,6 +167,11 @@ export interface HandoffDecision {
   selection?: HandoffSelectionReceipt;
   /** Present on a restored legacy decision (pre-destination). */
   legacy?: true;
+  /**
+   * Proven authoring origin, recorded when the decision was created. Absent
+   * means no Director authority; a malformed present value rejects the record.
+   */
+  origin?: HandoffOrigin;
   /** Bounded evidence of applied/failed routes. */
   receipts: HandoffRouteReceipt[];
 }
@@ -170,7 +210,7 @@ function bounded(value: unknown, max: number): string | undefined {
 }
 
 export function isHandoffDestination(value: unknown): value is HandoffDestination {
-  return value === "orchestrator" || value === "build";
+  return value === "orchestrator" || value === "build" || value === "director";
 }
 
 function isState(value: unknown): value is HandoffDecisionState {
@@ -240,6 +280,8 @@ export interface CreateHandoffDecisionInput {
   /** A restored decision keeps its id through reload/recovery. */
   decisionId?: string;
   legacy?: true;
+  /** Proven Director authoring origin (never inferred from a filename). */
+  origin?: HandoffOrigin;
 }
 
 /**
@@ -283,6 +325,7 @@ export function createHandoffDecision(
       createdAt: input.now,
       updatedAt: input.now,
       receipts: [],
+      ...(input.origin === "director" ? { origin: "director" as const } : {}),
       ...(legacy ? { legacy: true as const } : {}),
     },
   };
@@ -330,6 +373,22 @@ export function approveHandoffPlan(
   }
   if (input.planHash !== undefined && input.planHash !== decision.planHash) {
     return { ok: false, code: "invalid", error: "the plan changed after it was shown" };
+  }
+  if (decision.roster !== undefined) {
+    // Bind the exact ordered roster identity to the exact body identity the
+    // human is approving; a roster-only or body-only revision never approves.
+    const identity = canonicalRosterIdentity(decision.roster.milestones);
+    if (
+      identity.sha256 !== decision.roster.rosterSha256 ||
+      identity.count !== decision.roster.count ||
+      decision.roster.bodyHash !== decision.planHash
+    ) {
+      return {
+        ok: false,
+        code: "invalid",
+        error: "the roster no longer matches the exact plan that was shown",
+      };
+    }
   }
   return {
     ok: true,
@@ -381,6 +440,22 @@ export function selectHandoffDestination(
   if (!isHandoffDestination(destination)) {
     return { ok: false, code: "invalid", error: "unknown destination" };
   }
+  // Approval boundary, both directions: Director requires proven origin;
+  // a proven Director decision may only go to Director.
+  if (destination === "director" && decision.origin !== "director") {
+    return {
+      ok: false,
+      code: "invalid",
+      error: "Director destination requires a proven Director origin",
+    };
+  }
+  if (decision.origin === "director" && destination !== "director") {
+    return {
+      ok: false,
+      code: "invalid",
+      error: "a Director-origin decision only routes to Director",
+    };
+  }
   return {
     ok: true,
     decision: {
@@ -393,6 +468,61 @@ export function selectHandoffDestination(
 }
 
 /** True when this event still describes the decision (path + content + cycle). */
+/**
+ * Whether a proposed roster may travel with this exact body.
+ *
+ * It must belong to the same body identity; and when that body was reviewed,
+ * the roster itself must be the one the review entitled (a roster-only
+ * revision invalidates the entitlement). When the body was not reviewed the
+ * proposal is still shown, because the human gate is the authority.
+ */
+export function directorRosterEntitled(input: {
+  bodyHash: string;
+  bodyReviewed: boolean;
+  roster:
+    | { bodyHash: string; rosterSha256: string; reviewedSha256?: string }
+    | undefined;
+}): boolean {
+  const roster = input.roster;
+  if (roster === undefined) return false;
+  if (roster.bodyHash !== input.bodyHash) return false;
+  if (!input.bodyReviewed) return true;
+  return roster.reviewedSha256 === roster.rosterSha256;
+}
+
+/**
+ * Attach a validated roster to the decision that presents the exact plan
+ * body beside it. The roster stays a proposal: it carries no executable
+ * authority and the body digest binds it to the bytes the human saw.
+ */
+export function attachDirectorRoster(
+  decision: HandoffDecision,
+  roster: readonly { text: string; notes?: string }[],
+  body: string,
+  caps: { maxMilestones: number },
+):
+  | { ok: true; decision: HandoffDecision }
+  | { ok: false; reason: string } {
+  const proposal = validateRosterProposal(roster, caps);
+  if (!proposal.ok) return proposal;
+  return {
+    ok: true,
+    decision: {
+      ...decision,
+      roster: {
+        version: 1,
+        rosterSha256: proposal.identity.sha256,
+        bodyHash: planHash(body),
+        count: proposal.identity.count,
+        milestones: roster.map((entry) => ({
+          text: entry.text,
+          ...(entry.notes === undefined ? {} : { notes: entry.notes }),
+        })),
+      },
+    },
+  };
+}
+
 export function handoffDecisionMatches(
   decision: HandoffDecision,
   input: { planPath?: string; planHash?: string; reviewCycleId?: number },
@@ -420,6 +550,13 @@ export function handoffRouteFor(decision: HandoffDecision): HandoffRoute | undef
       planPath: decision.planPath,
       decisionId: decision.decisionId,
       ...(decision.approval?.feedback ? { feedback: decision.approval.feedback } : {}),
+    };
+  }
+  if (destination === "director") {
+    return {
+      kind: "director-start",
+      planPath: decision.planPath,
+      decisionId: decision.decisionId,
     };
   }
   return {
@@ -488,6 +625,20 @@ export function beginHandoffRoute(
       error: `the selected destination is ${decision.destination}, not ${input.destination}`,
     };
   }
+  if (input.destination === "director" && decision.origin !== "director") {
+    return {
+      ok: false,
+      code: "invalid",
+      error: "Director routing requires a proven Director origin",
+    };
+  }
+  if (decision.origin === "director" && input.destination !== "director") {
+    return {
+      ok: false,
+      code: "invalid",
+      error: "a Director-origin decision only routes to Director",
+    };
+  }
   const routing: HandoffDecision = {
     ...decision,
     state: "routing",
@@ -524,7 +675,12 @@ export function consumeHandoffRoute(
   if (!destination) {
     return { ok: false, code: "no-selection", error: "no destination was selected" };
   }
-  const expected = destination === "build" ? "direct-build" : "orchestrator-start";
+  const expected =
+    destination === "build"
+      ? "direct-build"
+      : destination === "director"
+        ? "director-start"
+        : "orchestrator-start";
   if (input.route !== expected) {
     return {
       ok: false,
@@ -565,7 +721,11 @@ export function supersedeHandoffDecision(
           at: now,
           destination: decision.destination,
           route:
-            decision.destination === "build" ? "direct-build" : "orchestrator-start",
+            decision.destination === "build"
+              ? "direct-build"
+              : decision.destination === "director"
+                ? "director-start"
+                : "orchestrator-start",
           failure: reason,
         }
       : undefined;
@@ -595,7 +755,8 @@ function parseReceipts(raw: unknown): HandoffRouteReceipt[] {
       if (
         entry.route !== "direct-build" &&
         entry.route !== "orchestrator-start" &&
-        entry.route !== "orchestrator-prepare"
+        entry.route !== "orchestrator-prepare" &&
+        entry.route !== "director-start"
       ) {
         return [];
       }
@@ -624,6 +785,8 @@ interface DecisionIdentity {
   reviewCycleId: number;
   source: "auto" | "manual";
   presenter: HandoffPresenter;
+  /** Present only for a proven Director-authoring decision. */
+  origin?: HandoffOrigin;
 }
 
 /** Validate the identity/correlation fields shared by all versions. */
@@ -638,6 +801,9 @@ function parseIdentity(raw: Record<string, unknown>): DecisionIdentity | undefin
   }
   if (raw.source !== "auto" && raw.source !== "manual") return undefined;
   if (raw.presenter !== "browser" && raw.presenter !== "native") return undefined;
+  // An unrecognized PRESENT origin rejects the record instead of silently
+  // downgrading it to an ordinary handoff.
+  if (raw.origin !== undefined && raw.origin !== "director") return undefined;
   return {
     decisionId,
     planPath,
@@ -646,6 +812,7 @@ function parseIdentity(raw: Record<string, unknown>): DecisionIdentity | undefin
     reviewCycleId: raw.reviewCycleId as number,
     source: raw.source,
     presenter: raw.presenter,
+    ...(raw.origin === "director" ? { origin: "director" as const } : {}),
   };
 }
 
@@ -702,10 +869,16 @@ function parseApproval(raw: unknown): HandoffApprovalReceipt | undefined {
 function parseSelection(raw: unknown): HandoffSelectionReceipt | undefined {
   if (!isRecord(raw) || typeof raw.at !== "number") return undefined;
   if (!isHandoffDestination(raw.destination)) return undefined;
+  const via: HandoffSelectionVia =
+    raw.via === "command"
+      ? "command"
+      : raw.via === "approval"
+        ? "approval"
+        : "native";
   return {
     at: raw.at,
     destination: raw.destination,
-    via: raw.via === "command" ? "command" : "native",
+    via,
   };
 }
 
@@ -723,6 +896,53 @@ function parseV2Decision(raw: Record<string, unknown>): HandoffDecision | undefi
   return parseDecisionBody(raw);
 }
 
+/** Bounded codec for the optional authoring roster; malformed rejects it. */
+function parseDirectorRoster(raw: unknown): HandoffDirectorRoster | undefined {
+  if (!isRecord(raw) || raw.version !== 1) return undefined;
+  const isHash = (value: unknown): value is string =>
+    typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  if (!isHash(raw.rosterSha256)) return undefined;
+  if (
+    typeof raw.bodyHash !== "string" ||
+    raw.bodyHash.length === 0 ||
+    raw.bodyHash.length > 128
+  ) {
+    return undefined;
+  }
+  if (
+    typeof raw.count !== "number" ||
+    !Number.isInteger(raw.count) ||
+    raw.count < 1 ||
+    raw.count > 50
+  ) {
+    return undefined;
+  }
+  if (!Array.isArray(raw.milestones) || raw.milestones.length !== raw.count) {
+    return undefined;
+  }
+  const milestones: Array<{ text: string; notes?: string }> = [];
+  for (const entry of raw.milestones) {
+    if (
+      !isRecord(entry) ||
+      typeof entry.text !== "string" ||
+      entry.text.length === 0
+    ) {
+      return undefined;
+    }
+    milestones.push({
+      text: entry.text,
+      ...(typeof entry.notes === "string" ? { notes: entry.notes } : {}),
+    });
+  }
+  return {
+    version: 1,
+    rosterSha256: raw.rosterSha256,
+    bodyHash: raw.bodyHash,
+    count: raw.count,
+    milestones,
+  };
+}
+
 function parseDecisionBody(raw: Record<string, unknown>): HandoffDecision | undefined {
   if (!isState(raw.state)) return undefined;
   const identity = parseIdentity(raw);
@@ -737,9 +957,13 @@ function parseDecisionBody(raw: Record<string, unknown>): HandoffDecision | unde
 
   const approval = parseApproval(raw.approval);
   const selection = parseSelection(raw.selection);
+  // A malformed PRESENT roster rejects the whole decision; absent is history.
+  const roster = raw.roster === undefined ? undefined : parseDirectorRoster(raw.roster);
+  if (raw.roster !== undefined && roster === undefined) return undefined;
   return {
     version: HANDOFF_DECISION_VERSION,
     ...identity,
+    ...(roster === undefined ? {} : { roster }),
     reviewOwned: raw.reviewOwned === true,
     ...(destination ? { destination } : {}),
     state: raw.state,

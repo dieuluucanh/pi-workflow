@@ -245,6 +245,9 @@ function evaluateItem(
     } else {
       reason = `the required command \`${wanted}\` has no recorded exit status on its latest invocation`;
     }
+    if (!passed && item.unavailableReason) {
+      reason = `${reason}; ${item.unavailableReason}`;
+    }
     return {
       item: { ...item, state: "pending" },
       state: "pending",
@@ -544,9 +547,14 @@ export interface AcceptancePorts {
   run: () => OrchestratorRun | undefined;
   /**
    * Apply the accepted run and the owned TODO completion in ONE synchronous
-   * block, after every await and the final re-check.
+   * block, after every await and the final re-check. Returning false (or
+   * throwing) means the durable commit was not confirmed; acceptance must not
+   * be published in that case.
    */
-  commit: (run: OrchestratorRun, acceptedRowRef: string) => void;
+  commit: (
+    run: OrchestratorRun,
+    acceptedRowRef: string,
+  ) => boolean | { ok: boolean; error?: string } | void;
   now?: () => number;
   /** Live child phase, if a child is registered. */
   childPhase?: () => string | undefined;
@@ -1254,8 +1262,35 @@ export async function acceptOrchestratorRow(
     };
   }
 
-  // Exactly one caller commits: acceptance + owned TODO completion.
-  ports.commit(result.run, rowRef);
+  // Exactly one caller commits: acceptance + owned TODO completion. The
+  // durable commit and readback must succeed before acceptance is published.
+  let commitFailure: string | undefined;
+  try {
+    const committed = ports.commit(result.run, rowRef);
+    if (committed === false) {
+      commitFailure = "the durable commit returned failure";
+    } else if (
+      committed !== undefined &&
+      typeof committed === "object" &&
+      committed.ok === false
+    ) {
+      commitFailure = committed.error ?? "the durable commit failed";
+    }
+  } catch (error: unknown) {
+    commitFailure = error instanceof Error ? error.message : String(error);
+  }
+  if (commitFailure !== undefined) {
+    return {
+      ok: false,
+      code: "commit_failed",
+      text: refusalText(
+        "commit_failed",
+        `The row decision could not be durably committed/read back (${commitFailure.slice(0, 240)}); nothing was accepted or published.`,
+      ),
+      rowRevision: currentRow.revision,
+      ...(capturedAttemptId ? { attemptId: capturedAttemptId } : {}),
+    };
+  }
   const acceptedRow = runRow(result.run, rowRef)!;
   const attemptId = result.attemptId;
   return {
@@ -1324,4 +1359,32 @@ export function createAcceptanceService(ports: AcceptancePorts): AcceptanceServi
       return run;
     },
   };
+}
+
+/**
+ * A bounded, read-only line naming the row's OUTSTANDING required checks.
+ *
+ * Reuses the one evaluator (`evaluateAcceptanceCriteria`, and through it the
+ * argv-boundary `classifyCommandMatch`): a masked/compound invocation never
+ * satisfies a criterion, and a broad check is named as-is. Review-only items
+ * are the parent's and are never described as a child check.
+ */
+export function describeOutstandingRequiredChecks(input: {
+  items: readonly OrchestratorAcceptanceItem[];
+  evidence: OrchestratorAttemptEvidence | undefined;
+}): string | undefined {
+  if (input.items.length === 0) return undefined;
+  const evaluation = evaluateAcceptanceCriteria({
+    items: input.items,
+    outcome: "settled",
+    todos: undefined,
+    evidence: input.evidence,
+  });
+  const pending = evaluation.items.filter(
+    (item) => item.check !== undefined && item.state !== "satisfied",
+  );
+  if (pending.length === 0) return undefined;
+  return `Outstanding required check(s): ${pending
+    .map((item) => `${item.id} (${item.check?.kind})`)
+    .join(", ")}.`;
 }

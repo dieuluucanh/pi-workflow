@@ -200,6 +200,7 @@ test("profiles: sanitizer drops bad entries, unknown role keys and invalid model
     "builder",
     "reviewer",
     "orchestrator",
+    "director",
   ]);
 });
 

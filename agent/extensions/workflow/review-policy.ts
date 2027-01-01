@@ -23,10 +23,11 @@
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
 import { ORCHESTRATOR_CHILD_OWNED_PHASES } from "./orchestrator-child-controller.ts";
 import type { OrchestratorRunPhase } from "./orchestrator-run.ts";
+import type { DirectorRunPhase } from "./director-run.ts";
 import type { WorkflowMode } from "./workflow-mode.ts";
 
 /** What is asking for a Reviewer round. */
-export type ReviewerTrigger = "auto" | "manual" | "resume";
+export type ReviewerTrigger = "auto" | "manual" | "resume" | "director";
 
 /**
  * Child phases in which the child owns the session.
@@ -50,6 +51,14 @@ export const EXECUTING_RUN_PHASES: readonly OrchestratorRunPhase[] = ["running"]
 export interface ExecutionOwnershipInput {
   childPhase?: OrchestratorChildPhase;
   runPhase?: OrchestratorRunPhase;
+  /** The live Director run phase (any bound run, once approved). */
+  directorRunPhase?: DirectorRunPhase;
+  /**
+   * The Director child projected through `directorChildExclusivePhase`, so a
+   * planner/orchestrator child the Director own
+   * blocks transitions exactly like an Orchestrator Build child.
+   */
+  directorChildPhase?: OrchestratorChildPhase;
 }
 
 /**
@@ -96,6 +105,13 @@ export interface ReviewerAdmissionInput extends ExecutionOwnershipInput {
   hasCurrentPlanSubmission?: boolean;
   /** True when the round belongs to a superseded session or cycle. */
   staleOwner?: boolean;
+  /**
+   * Root-owned exact-artifact Director re-review. The caller has already
+   * validated the bound row/artifact/custody; this bypasses only the
+   * Plan-mode/execution-ownership checks. An Orchestrator child is still
+   * refused.
+   */
+  directorReview?: boolean;
 }
 
 /**
@@ -121,7 +137,7 @@ export function admitReviewer(
         "This review belongs to a superseded session or plan cycle — it will not start.",
     };
   }
-  if (executionOwnsSession(input)) {
+  if (input.directorReview !== true && executionOwnsSession(input)) {
     return {
       ok: false,
       code: "executing-run",
@@ -129,7 +145,7 @@ export function admitReviewer(
         "An Orchestrator run owns this session — finish, pause or abort it before reviewing a plan. Row verification is not a review round.",
     };
   }
-  if (input.mode !== "plan") {
+  if (input.directorReview !== true && input.mode !== "plan") {
     return {
       ok: false,
       code: "not-plan",
@@ -159,7 +175,9 @@ export function admitReviewer(
 
 export type ModeTransitionRefusalCode =
   | "orchestrator-child"
-  | "executing-run";
+  | "executing-run"
+  | "director-run"
+  | "director-child";
 
 export type ModeTransitionAdmission =
   | { ok: true }
@@ -199,6 +217,36 @@ export function admitModeTransition(
       reason:
         "An Orchestrator run owns this session — /orchestrator abort or /orchestrator stop first.",
     };
+  }
+  // Leaving a Director is refused while its run is running/paused or a child
+  // owns the turn: both are real writers this session cannot strand. A bound
+  // run in a settled phase (ready/complete/incomplete/interrupted) does not
+  // block, so Tab can still leave execution when nothing is live.
+  const leavingDirector =
+    input.currentMode === "director" && input.target !== "director";
+  if (leavingDirector) {
+    if (
+      input.directorRunPhase === "running" ||
+      input.directorRunPhase === "paused"
+    ) {
+      return {
+        ok: false,
+        code: "director-run",
+        reason:
+          "A Director run owns this session — /director abort or /director skip first.",
+      };
+    }
+    if (
+      input.directorChildPhase !== undefined &&
+      EXECUTING_CHILD_PHASES.includes(input.directorChildPhase)
+    ) {
+      return {
+        ok: false,
+        code: "director-child",
+        reason:
+          "A Director child owns the session — finish, pause or abort it before switching modes.",
+      };
+    }
   }
   return { ok: true };
 }

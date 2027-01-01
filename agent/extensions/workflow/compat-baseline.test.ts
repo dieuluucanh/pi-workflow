@@ -73,6 +73,7 @@ import { fileURLToPath } from "node:url";
 import workflowExtension from "./index.ts";
 import { BUILT_IN_ROLES, defaultRoleConfig, ROLE_CONFIG_VERSION } from "./roles.ts";
 import { PROFILE_ROLES } from "./profiles.ts";
+import { MODE_CYCLE_ORDER, modePresentation } from "./workflow-mode.ts";
 import { WORKFLOW_STATUS_KEYS } from "./workflow-status.ts";
 import {
   fakeSdk,
@@ -96,6 +97,7 @@ interface Baseline {
   roles: { builtIn: string[]; configVersion: number; profileRoles: string[] };
   statusKeys: Record<string, string>;
   widgetKeys: string[];
+  modes: string[];
 }
 
 function readBaseline(): Baseline {
@@ -203,16 +205,18 @@ test("compat baseline: mode rules survive any tool-list refresh", () => {
     assert.ok(baseline.planActiveTools.includes(tool), `plan must include ${tool}`);
   }
   // Build is the full normal set; nothing from Plan is lost EXCEPT the
-  // Plan-only `plan_revision_done` (the Planner↔Reviewer loop's child report,
-  // which answers a revision turn Build never has).
+  // Planner-only tools (the revision child report and acceptance manifest).
+  const plannerOnlyTools = ["plan_revision_done", "plan_acceptance_manifest"];
   for (const tool of baseline.planActiveTools) {
-    if (tool === "plan_revision_done") continue;
+    if (plannerOnlyTools.includes(tool)) continue;
     assert.ok(baseline.buildActiveTools.includes(tool), `build must include ${tool}`);
   }
-  assert.ok(baseline.planActiveTools.includes("plan_revision_done"));
-  assert.equal(baseline.buildActiveTools.includes("plan_revision_done"), false);
+  for (const tool of plannerOnlyTools) {
+    assert.ok(baseline.planActiveTools.includes(tool));
+    assert.equal(baseline.buildActiveTools.includes(tool), false);
+  }
   assert.deepEqual(
-    baseline.planActiveTools.filter((tool) => tool !== "plan_revision_done"),
+    baseline.planActiveTools.filter((tool) => !plannerOnlyTools.includes(tool)),
     baseline.buildActiveTools,
   );
 });
@@ -236,12 +240,27 @@ test("compat baseline: roles and profile whitelist stay aligned", () => {
   }
 });
 
+test("compat baseline: Director is an additive root mode", () => {
+  const baseline = readBaseline();
+  assert.deepEqual(baseline.modes, [
+    "default",
+    "plan",
+    "orchestrator",
+    "build",
+    "director",
+  ]);
+  assert.equal(MODE_CYCLE_ORDER.includes("director"), false);
+  assert.equal(modePresentation("director").key, "director");
+  assert.equal(modePresentation("director").menuLabel, "Director");
+});
+
 test("compat baseline: host-consumed status and widget keys are stable", () => {
   const baseline = readBaseline();
   assert.deepEqual({ ...WORKFLOW_STATUS_KEYS }, baseline.statusKeys);
   assert.deepEqual(baseline.widgetKeys, [
     "workflow-review-status",
     "workflow-todos",
+    "workflow-worktree",
   ]);
 });
 

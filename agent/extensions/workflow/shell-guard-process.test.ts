@@ -13,7 +13,14 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { spawn } from "node:child_process";
+import {
+  createBashToolDefinition,
+  createPowerShellToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 
 const node = JSON.stringify(process.execPath);
 const tool = createBashToolDefinition(process.cwd());
@@ -78,6 +85,76 @@ test(
         return true;
       },
     );
+  },
+);
+
+test(
+  "native: deadline cancels nested owned descendants without late mutations; unrelated process stays alive",
+  { timeout: 20_000 },
+  async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "sg-process-"));
+    const marker = path.join(root, "late-mutation.txt");
+    const fatalMarker = path.join(root, "late-mutation-fatal.txt");
+    // Embed POSIX-separated paths in the nested script: Windows backslashes
+    // would be consumed as escapes by the shell wrapper, writing markers into
+    // the repository working directory instead of the temp directory.
+    const markerArg = marker.split(path.sep).join("/");
+    const fatalMarkerArg = fatalMarker.split(path.sep).join("/");
+    const unrelated = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    try {
+      const nestedScript = `setTimeout(() => { require('fs').writeFileSync(${JSON.stringify(markerArg)}, 'late'); try { require('fs').writeFileSync(${JSON.stringify(fatalMarkerArg)}, 'late'); } catch {} }, 1200); setTimeout(() => {}, 60000);`;
+      const outer = `const { spawn } = require('node:child_process'); spawn(process.execPath, ['-e', ${JSON.stringify(nestedScript)}], { stdio: 'ignore', windowsHide: true }); setTimeout(() => {}, 60000);`;
+      await assert.rejects(
+        run(`${node} -e ${JSON.stringify(outer)}`, 0.5),
+        /Command timed out after 0\.5 seconds/,
+      );
+      // Give a leaked descendant a chance to perform its late mutation.
+      await new Promise((resolve) => setTimeout(resolve, 2200));
+      assert.equal(fs.existsSync(marker), false, "nested descendant must not mutate after deadline");
+      assert.equal(fs.existsSync(fatalMarker), false);
+      assert.equal(unrelated.exitCode, null, "unrelated owned fixture must remain alive");
+      assert.equal(unrelated.killed, false);
+
+      const result = (await run(`${node} -e "console.log('after-ok')"`, 5)) as {
+        content?: Array<{ text?: string }>;
+      };
+      const text = (result.content ?? []).map((p) => p.text ?? "").join("\n");
+      assert.match(text, /after-ok/);
+    } finally {
+      try {
+        unrelated.kill();
+      } catch {
+        /* best effort */
+      }
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "native: PowerShell deadline cancels a waiting command (Windows only)",
+  { timeout: 20_000, skip: process.platform !== "win32" },
+  async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "sg-ps-"));
+    try {
+      const ps = createPowerShellToolDefinition(root);
+      const psCtx = { ...ctx, cwd: root };
+      await assert.rejects(
+        ps.execute(
+          "ps-timeout",
+          { command: "Start-Sleep -Seconds 60", timeout: 0.8 },
+          undefined as never,
+          undefined,
+          psCtx as never,
+        ),
+        /Command timed out after 0\.8 seconds/,
+      );
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   },
 );
 

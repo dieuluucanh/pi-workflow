@@ -64,6 +64,26 @@ test("reviewHandoffRecovery: completed applies the recorded decision", () => {
   );
 });
 
+test("reviewHandoffRecovery: a known pending hash requires a verifiable snapshot", () => {
+  const unavailable = {
+    action: "clear",
+    reason: "the reviewed plan snapshot is unavailable",
+  } as const;
+  assert.deepEqual(
+    reviewHandoffRecovery({ status: "pending", pendingHash: "h1" }),
+    unavailable,
+  );
+  assert.deepEqual(
+    reviewHandoffRecovery({ status: "completed", approved: true, pendingHash: "h1" }),
+    unavailable,
+  );
+  assert.deepEqual(
+    reviewHandoffRecovery({ status: "completed", approved: true }),
+    unavailable,
+    "legacy approvals without any identity fail closed",
+  );
+});
+
 test("reviewHandoffRecovery: missing and malformed statuses clear", () => {
   assert.deepEqual(reviewHandoffRecovery({ status: "missing" }), {
     action: "clear",

@@ -40,6 +40,7 @@ import {
 } from "./review-providers.ts";
 import type { InProcessChildSession } from "./in-process-child.ts";
 import { createIsolatedSession } from "./isolated-session.ts";
+import type { NestedRunPortLease } from "./director-nested-run-port.ts";
 
 /** Type-only handle on the Pi SDK. Erased at compile time. */
 export type PiCodingAgentSdk = typeof import("@earendil-works/pi-coding-agent");
@@ -71,6 +72,8 @@ export interface ReviewFallbackModel {
   provider: string;
   id: string;
   thinking: string;
+  /** Provenance supplied by the resolver (`parent`, `profile:<name>`, `role:*`, `explicit`). */
+  source?: string;
 }
 
 export interface ReviewModeConfig {
@@ -121,6 +124,12 @@ export interface ReviewModeConfig {
    * ends a silent pass in seconds either way.
    */
   timeoutMs: number;
+  /**
+   * Max time without a child event before the pass is treated as stalled.
+   * 0 disables the idle cap (the total `timeoutMs` still applies).
+   * Default 180_000 (3 minutes).
+   */
+  idleTimeoutMs: number;
 }
 
 export const DEFAULT_REVIEW_MODE_CONFIG: Readonly<ReviewModeConfig> = {
@@ -135,6 +144,7 @@ export const DEFAULT_REVIEW_MODE_CONFIG: Readonly<ReviewModeConfig> = {
   recoveryBudgetMs: 0,
   exploreBudget: 1,
   timeoutMs: 300_000,
+  idleTimeoutMs: 180_000,
   contextChars: 15_000,
   contextEntries: 30,
   contextToolChars: 1_000,
@@ -150,6 +160,8 @@ const EXPLORE_MIN = 0;
 const EXPLORE_MAX = 8;
 const TIMEOUT_MIN = 0;
 const TIMEOUT_MAX = 3_600_000;
+const IDLE_TIMEOUT_MIN = 30_000;
+const IDLE_TIMEOUT_MAX = 900_000;
 const CONTEXT_CHARS_MIN = 1_000;
 const CONTEXT_CHARS_MAX = 60_000;
 const CONTEXT_ENTRIES_MIN = 1;
@@ -187,12 +199,39 @@ export function buildReviewerFallbacks(input: {
         /* a registry miss keeps the stored level */
       }
     }
-    out.push({ provider, id, thinking });
+    out.push({
+      provider,
+      id,
+      thinking,
+      ...(candidate.source ? { source: candidate.source } : {}),
+    });
   };
   push(input.parentModel);
   push(input.baseReviewer);
   push(input.basePlanner);
   return out;
+}
+
+/**
+ * The derived fallback list (parent → reviewer role → planner role), deduped
+ * and thinking-clamped, with each candidate's `source` preserved.
+ *
+ * It deliberately does NOT take the explicit `fallbackModel`: the existing
+ * `buildReviewerAttempts` owns the base + explicit ordering, so the explicit
+ * fallback is never added twice.
+ */
+export function reviewFallbackModels(input: {
+  parentModel?: ReviewFallbackModel;
+  reviewerRole?: ReviewFallbackModel;
+  plannerRole?: ReviewFallbackModel;
+  clampThinking?: (model: ReviewFallbackModel) => string;
+}): ReviewFallbackModel[] {
+  return buildReviewerFallbacks({
+    ...(input.parentModel ? { parentModel: input.parentModel } : {}),
+    ...(input.reviewerRole ? { baseReviewer: input.reviewerRole } : {}),
+    ...(input.plannerRole ? { basePlanner: input.plannerRole } : {}),
+    ...(input.clampThinking ? { clampThinking: input.clampThinking } : {}),
+  });
 }
 
 /**
@@ -220,6 +259,7 @@ export function buildReviewerAttempts(input: {
       provider,
       id,
       thinking: candidate.thinking.trim() || "high",
+      ...(candidate.source ? { source: candidate.source } : {}),
     });
   };
   push(input.base);
@@ -326,6 +366,15 @@ export function coerceReviewModeConfig(
       base.exploreBudget,
     ),
     timeoutMs: clampInt(r.timeoutMs, TIMEOUT_MIN, TIMEOUT_MAX, base.timeoutMs),
+    idleTimeoutMs:
+      Number(r.idleTimeoutMs) === 0
+        ? 0
+        : clampInt(
+            r.idleTimeoutMs,
+            IDLE_TIMEOUT_MIN,
+            IDLE_TIMEOUT_MAX,
+            base.idleTimeoutMs,
+          ),
     contextChars: clampInt(
       r.contextChars,
       CONTEXT_CHARS_MIN,
@@ -516,7 +565,7 @@ export function isReviewEnabled(cwd: string, agentDir: string): boolean {
  * only the `enabled` check — limits, model and prompt still come from saved
  * config. Never persisted; the manual path never flips `enabled`.
  */
-export type ReviewTrigger = "auto" | "manual";
+export type ReviewTrigger = "auto" | "manual" | "director";
 
 /**
  * The manual-review gate: true whenever review settings are readable,
@@ -655,6 +704,10 @@ export interface ReviewStatusInput {
 export function formatReviewStatusLines(input: ReviewStatusInput): string[] {
   const c = input.config;
   const model = input.reviewer;
+  const idleLabel =
+    c.idleTimeoutMs === 0
+      ? "disabled"
+      : `${Math.round(c.idleTimeoutMs / 1000)}s`;
   const lines = [
     `Review Mode: ${input.enabled ? "ENABLED" : "disabled"}`,
     `  reviewer model : ${
@@ -667,7 +720,7 @@ export function formatReviewStatusLines(input: ReviewStatusInput): string[] {
     `  explore budget : ${c.exploreBudget}   timeout: ${formatReviewTimeoutLabel(
       c.timeoutMs,
       input.timeoutSource,
-    )}`,
+    )}   idle: ${idleLabel}`,
     `  recovery       : ${c.providerRecovery}${
       c.providerRecovery === "fallback"
         ? ` (${c.providerRetries} SDK retry/model; budget ${
@@ -904,6 +957,26 @@ export interface ReviewPassResult {
   at: number;
 }
 
+/** Typed reason a review round could not produce a verdict. */
+export type ReviewFailureKind =
+  | "provider"
+  | "timeout"
+  | "stalled"
+  | "bootstrap"
+  | "aborted"
+  | "shell_guard"
+  | "unknown";
+
+/** Bounded infrastructure-failure provenance. Never invents a verdict. */
+export interface ReviewFailure {
+  kind: ReviewFailureKind;
+  reason: string;
+  providerError?: string;
+  elapsedMs?: number;
+  lastEvent?: string;
+  at: number;
+}
+
 /** Full Review Mode runtime state (persisted on every phase boundary). */
 export interface ReviewState {
   phase: ReviewPhase;
@@ -945,6 +1018,12 @@ export interface ReviewState {
   recoveryAttempts?: string[];
   /** Last provider error text captured during the round. */
   providerError?: string;
+  /** Typed infrastructure failure; present only when no verdict was produced. */
+  failure?: ReviewFailure;
+  /** Which layer resolved the reviewer model (`profile:<name>`, `role`, ...). */
+  modelSource?: string;
+  /** Last child event observed, for the idle/stall diagnostic. */
+  lastEventAt?: number;
   /** Number of `review_explore` subagents used this round. */
   exploreUsed: number;
   /** Input tokens reported by the child session, when available. */
@@ -2857,8 +2936,15 @@ export interface CreateReviewSessionOptions {
    * runtime builds in by construction.
    */
   parentProviders?: unknown;
+  /**
+   * Optional persisted manager factory. Defaults to the in-memory manager.
+   * The worktree passes this to give the reviewer its own session file.
+   */
+  sessionManager?: (sdk: unknown, sessionId: string) => unknown;
   /** Injectable for tests; defaults to a real dynamic import. */
   loadSdk?: ReviewSdkLoader;
+  /** Memory-only nested-run lease for a Director-owned reviewer. */
+  nestedRunLease?: NestedRunPortLease;
 }
 
 export interface CreateReviewSessionResult {
@@ -2931,6 +3017,12 @@ export async function createReviewSession(
         parentSurfaceFound,
         modelsJsonPath: path.join(options.agentDir, "models.json"),
       }),
+    ...(options.sessionManager === undefined
+      ? {}
+      : { sessionManager: options.sessionManager }),
+    ...(options.nestedRunLease === undefined
+      ? {}
+      : { nestedRunLease: options.nestedRunLease }),
     loadSdk: options.loadSdk,
   });
 

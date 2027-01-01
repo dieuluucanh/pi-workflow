@@ -1,30 +1,12 @@
 /**
- * Workflow Extension — pure composer projection for an in-process Build child.
+ * Workflow Extension — pure composer projection for an Orchestrator root.
  *
- * The child is a separate AgentSession and its UI bridge deliberately no-ops
- * every chrome surface, so the parent must project the child's activity onto the
- * one composer both Parent and Child views share. This module is deliberately
- * pure: it decides text and Esc ownership only. The editor owns rendering and
- * the host wiring owns lifecycle.
- *
- * What the border may say, and why it is narrow:
- *
- *   - the phase word (`Working`, `Paused`, `Verifying`, …) and the controls;
- *   - NOT the latest tool/command. `lastTool` is a tool name plus an excerpt of
- *     its key argument (up to 100 chars for `bash`/`edit`), which pushed the
- *     line to ~190 columns and displaced the state on a normal terminal. The
- *     tool stream already lives in the child transcript band;
- *   - NOT the frozen-row counter (`Builder n/m`) or the child's own `n/m
- *     todos`. The pinned TODO pane owns progress, and the footer
- *     (`workflow-orchestrator`) owns the telemetry (model, context, tokens,
- *     elapsed).
- *
- * The accepted input type is narrowed to the three fields this projection uses,
- * so re-introducing either echo requires widening it on purpose.
- *
- * Every line names the control the user can actually run in that phase. A warm
- * pause is resumed with `/orchestrator resume`; a disposed child needs
- * `/orchestrator retry`. `/orchestrator-retry` does not exist.
+ * The root session is the only user-facing conversation. The owned Build child
+ * is a separate AgentSession, so the composer shows two independent facts:
+ * what the ROOT is doing (ready/working/interrupted/failed) and the separate
+ * execution/work state (Builder running/paused/aborted, report ready, hold,
+ * stop). Esc ownership belongs to the child/run transition and never changes
+ * just because the root is busy or because a spinner is drawn.
  */
 
 import type {
@@ -35,6 +17,16 @@ import {
   orchestratorChildLive,
   orchestratorChildReported,
 } from "./orchestrator-child-controller.ts";
+import {
+  composeRootComposerActivity,
+  normalizeRootActivity,
+  type ComposerWorkFacts,
+  type RootActivityInput,
+} from "./composer-activity.ts";
+import {
+  providerLocalControlLine,
+  providerUnavailableLine,
+} from "./provider-health.ts";
 
 export type OrchestratorEscAction = "pause" | "swallow" | "pass";
 
@@ -51,8 +43,8 @@ export interface OrchestratorActivityInput {
   /**
    * Live child snapshot; `undefined` when no child owns execution.
    *
-   * Deliberately narrow: phase plus the two transient flags the copy needs.
-   * The border must not have access to the tool label or the row counters.
+   * Deliberately narrow: phase plus the transient flags the copy needs. The
+   * border must not have access to the tool label or the row counters.
    */
   child?:
     | (Pick<OrchestratorChildState, "phase" | "pausePending" | "retrying"> & {
@@ -68,18 +60,21 @@ export interface OrchestratorActivityInput {
    * previous child must never present Working.
    */
   owned?: boolean;
-  /**
-   * The PARENT session is running a turn (`ctx.isIdle() === false`).
-   *
-   * Only the warm retained-report branch uses it: `Report ready` alone says a
-   * completed child is still available, which reads as inert while the parent
-   * is actually working on it. Every other branch already describes an
-   * executing child, a specific transition, or the operator's next action, so
-   * blending `Working` into it would be contradictory (and a stop must never
-   * render as Working). A busy parent with no Orchestrator guidance returns
-   * `undefined` on purpose: both hosts already draw their own busy indicator.
-   */
+  /** Current root-session activity (the user-facing Orchestrator turn). */
+  rootActivity?: RootActivityInput;
+  /** Legacy boolean form kept for callers that only know busy/not-busy. */
   parentWorking?: boolean;
+  /** Bounded provider outage facts shared from the outage health record. */
+  providerOutage?: {
+    status?: number;
+    kind?: string;
+    route?: string;
+    shared: boolean;
+    rowRef?: string;
+    roundsUsed?: number;
+    roundsMax?: number;
+    lastProductiveRound?: number;
+  };
 }
 
 export interface OrchestratorActivity {
@@ -87,7 +82,7 @@ export interface OrchestratorActivity {
   line: string;
   /** Hint-free border line for narrow terminals. */
   compact: string;
-  /** True while the child is doing work (drives the spinner). */
+  /** True while the root or the child is visibly working (drives spinner). */
   busy: boolean;
   /** True only for a warm paused child. */
   paused: boolean;
@@ -95,26 +90,19 @@ export interface OrchestratorActivity {
   esc: OrchestratorEscAction;
 }
 
-const PAUSE_CMD = "/orchestrator pause";
-const PAUSE_HINT_ESC = "ESC or /orchestrator pause";
-const PAUSE_COMPACT_ESC = "Working · ESC to pause";
-const PAUSE_COMPACT_CMD = "Working · /orchestrator pause";
-const RESUME_CMD = "/orchestrator resume to continue";
+const PAUSE_CMD = "/orchestrator pause (Pause run)";
+const PAUSE_HINT_ESC = "ESC or /orchestrator pause (Pause run)";
+const PAUSE_COMPACT_ESC = "ESC to pause run";
+const PAUSE_COMPACT_CMD = "/orchestrator pause";
+const RESUME_CMD = "Resume run (/orchestrator resume)";
 const ABORT_CMD = "/orchestrator abort to stop";
-const REPAIR_CMD = "/orchestrator resume to repair on the warm session";
 const FRESH_CMD = "/orchestrator retry starts a fresh child";
 
 function childLive(phase: OrchestratorChildPhase | undefined): boolean {
   return orchestratorChildLive(phase);
 }
 
-/**
- * Decide what Esc means for the focused composer.
- *
- * The rule that matters most: once the child owns execution, Esc never falls
- * through to the host. A second Esc while pausing/paused/swallowing is
- * consumed without another pause request and, above all, without an abort.
- */
+/** Decide what Esc means for the focused composer. */
 export function orchestratorEscAction(
   input: OrchestratorActivityInput,
 ): OrchestratorEscAction {
@@ -127,17 +115,21 @@ export function orchestratorEscAction(
     return "pause";
   }
   // paused (including the pause-pending window), settling and reported all
-  // consume Esc: a repeat press must not become an implicit resume, continue
+  // consume Esc: a repeat press must never become an implicit resume, continue
   // or abort.
   return "swallow";
 }
 
-/**
- * Project the current run/child onto the composer.
- *
- * Returns `undefined` when no Orchestrator surface should own the composer:
- * no bound run, no live child, a completed/cancelled run, or a stale snapshot.
- */
+function rootFor(input: OrchestratorActivityInput): RootActivityInput {
+  if (input.rootActivity !== undefined) return input.rootActivity;
+  return input.parentWorking === true ? "working" : "ready";
+}
+
+export function orchestratorBlockedLabel(reason: string): string {
+  return /^\s*aborted\b/i.test(reason) ? "Builder aborted" : "Builder blocked";
+}
+
+/** Project the current root/run/child onto the composer. */
 export function orchestratorActivity(
   input: OrchestratorActivityInput,
 ): OrchestratorActivity | undefined {
@@ -147,9 +139,56 @@ export function orchestratorActivity(
   const escAvailable = input.escAvailable === true;
   const pauseHint = escAvailable ? PAUSE_HINT_ESC : PAUSE_CMD;
   const pauseCompact = escAvailable ? PAUSE_COMPACT_ESC : PAUSE_COMPACT_CMD;
+  const esc = orchestratorEscAction(input);
+  const tail: Omit<ComposerWorkFacts, "state" | "compact" | "esc"> = {};
 
-  // A stop is never rendered as Working/idle/cancelled until it is proved. A
-  // live child during the drain is "draining", not a new round.
+  const root = rootFor(input) ?? "ready";
+  const rootStatus = typeof root === "string" ? root : root.status;
+  const compose = (work: ComposerWorkFacts): OrchestratorActivity => {
+    const composed = composeRootComposerActivity({
+      actor: "Orchestrator",
+      root,
+      work,
+    });
+    return {
+      line: composed.line,
+      compact: composed.compact,
+      busy: composed.busy,
+      paused: composed.paused,
+      esc: composed.esc,
+    };
+  };
+
+  // Shared route exhaustion is a local outage state, not Working and not a
+  // user pause. It remains visible until a successful request clears it.
+  const outage = input.providerOutage;
+  if (outage && outage.shared && rootStatus !== "working") {
+    const liveChild = child !== undefined && childLive(phase);
+    const outageLine = providerUnavailableLine({
+      ...(outage.status === undefined ? {} : { status: outage.status }),
+      ...(outage.kind === undefined ? {} : { kind: outage.kind as never }),
+      ...(outage.rowRef === undefined ? {} : { rowRef: outage.rowRef }),
+      childRunning: liveChild,
+      shared: true,
+    });
+    const local = providerLocalControlLine({
+      ...(outage.route === undefined ? {} : { route: outage.route }),
+      ...(outage.roundsUsed === undefined ? {} : { roundsUsed: outage.roundsUsed }),
+      ...(outage.roundsMax === undefined ? {} : { roundsMax: outage.roundsMax }),
+      ...(outage.lastProductiveRound === undefined
+        ? {}
+        : { lastProductiveRound: outage.lastProductiveRound }),
+    });
+    return {
+      line: `${outageLine} · ${local}`,
+      compact: outageLine,
+      busy: false,
+      paused: false,
+      esc: "pass",
+    };
+  }
+
+  // A stop is never rendered as successful/idle/cancelled until proved.
   if (
     input.runPhase === "stopping" ||
     input.phaseUnsupported !== undefined ||
@@ -157,133 +196,154 @@ export function orchestratorActivity(
       input.stopIntentState === "reconciliation_required")
   ) {
     const live = child !== undefined && childLive(child.phase);
-    return {
-      line: live
-        ? "Stopping · draining the exact child · /orchestrator status"
-        : "Stopping — reconciliation required · /orchestrator stop rechecks the same intent · /orchestrator status",
-      compact: live ? "Stopping · draining" : "Stopping · reconcile",
-      busy: false,
+    return compose({
+      state: live ? "Stop pending · draining Builder" : "Stop pending · reconciliation required",
+      compact: "Stop pending",
+      guidance: live
+        ? `/orchestrator status${escAvailable ? " · ESC follows the host" : ""}`
+        : "/orchestrator stop rechecks the same intent · /orchestrator status",
+      rootVerb: "answering",
       paused: false,
+      executionBusy: false,
       esc: "swallow",
-    };
+    });
   }
 
   if (child && orchestratorChildReported(phase)) {
-    // The report is recorded and the SAME child/session is retained warm for a
-    // bounded continue window. It is neither Working nor Verifying, and it is
-    // NOT "already released": the two repair routes are distinct.
-    //
-    // A busy PARENT changes the reading: the guidance is now being acted on, so
-    // the line says so. Both variants keep the exact same commands and the same
-    // Esc ownership (`swallow`): the child is still retained and a repeat press
-    // must never become an implicit continue/abort.
-    const parentWorking = input.parentWorking === true;
-    return {
-      line: parentWorking
-        ? `Working · Report ready · warm child retained · ${REPAIR_CMD} · ${FRESH_CMD}`
-        : `Report ready · warm child retained · ${REPAIR_CMD} · ${FRESH_CMD}`,
-      compact: parentWorking
-        ? "Working · Report ready · warm"
-        : "Report ready · warm",
-      busy: parentWorking,
+    return compose({
+      state: "Report ready",
+      compact: "Report ready",
+      guidance: `warm child retained · ${RESUME_CMD} · ${FRESH_CMD}`,
       paused: false,
+      executionBusy: false,
       esc: "swallow",
-    };
+    });
   }
 
   if (child && childLive(phase)) {
     if (phase === "starting") {
-      return {
-        line: `Starting… · ${pauseHint} · ${ABORT_CMD}`,
-        compact: "Starting…",
-        busy: true,
+      return compose({
+        state: "Builder starting",
+        compact: "Builder starting",
+        readyLead: "Builder starting",
+        guidance: `${pauseHint} · ${ABORT_CMD}`,
         paused: false,
-        esc: orchestratorEscAction(input),
-      };
+        executionBusy: true,
+        esc,
+      });
     }
     if (phase === "running") {
       if (input.awaitingDialog === true) {
-        return {
-          line: `Waiting · answer the dialog · ${ABORT_CMD}`,
-          compact: "Waiting · answer the dialog",
-          busy: true,
+        return compose({
+          state: "Builder waiting",
+          compact: "Builder waiting",
+          readyLead: "Builder waiting",
+          guidance: `answer the dialog · ${ABORT_CMD}`,
           paused: false,
+          executionBusy: false,
           esc: "swallow",
-        };
+        });
       }
       if (child.retrying === true) {
-        return {
-          line: `Working · retrying… · ${pauseHint} · ${ABORT_CMD}`,
-          compact: "Working · retrying…",
-          busy: true,
+        return compose({
+          state: "Builder retrying…",
+          compact: "Builder retrying…",
+          readyLead: "Builder retrying…",
+          readyLeadCompact: "Builder retrying…",
+          guidance: `${pauseHint} · ${ABORT_CMD}`,
           paused: false,
+          executionBusy: true,
           esc: "pause",
-        };
+        });
       }
-      return {
-        line: `Working · ${pauseHint} · ${ABORT_CMD}`,
-        compact: pauseCompact,
-        busy: true,
+      return compose({
+        state: "Builder running",
+        compact: "Builder running",
+        readyLead: "Builder working",
+        readyLeadCompact: "Builder working",
+        guidance: `${pauseHint} · ${ABORT_CMD}`,
         paused: false,
+        executionBusy: true,
         esc: "pause",
-      };
+      });
     }
     if (phase === "paused") {
       if (child.pausePending === true) {
-        return {
-          line: `Pausing… · ${ABORT_CMD}`,
-          compact: "Pausing…",
-          busy: false,
+        return compose({
+          state: "Builder pausing…",
+          compact: "Builder pausing…",
+          readyLead: "Builder pausing…",
+          guidance: ABORT_CMD,
           paused: false,
+          executionBusy: false,
           esc: "swallow",
-        };
+        });
       }
-      return {
-        line: `Paused · ${RESUME_CMD} · ${ABORT_CMD}`,
-        compact: "Paused · /orchestrator resume",
-        busy: false,
+      return compose({
+        state: "Builder paused",
+        compact: "Builder paused",
+        guidance: `${RESUME_CMD} · ${ABORT_CMD}`,
         paused: true,
+        executionBusy: false,
         esc: "swallow",
-      };
+      });
     }
     // settling / verifying
-    return {
-      line: `Verifying · ${ABORT_CMD}`,
-      compact: "Verifying",
-      busy: false,
+    return compose({
+      state: "Builder verifying",
+      compact: "Builder verifying",
+      readyLead: "Builder verifying",
+      guidance: ABORT_CMD,
       paused: false,
+      executionBusy: false,
       esc: "swallow",
-    };
+    });
   }
 
   // No live child. Recovery states are guidance, not a Working claim.
   if (input.heldRowRef) {
-    return {
-      line: `Row ${input.heldRowRef} held — /orchestrator resume rechecks it · /orchestrator status`,
-      compact: `Held row ${input.heldRowRef}`,
-      busy: false,
+    return compose({
+      state: `Row ${input.heldRowRef} held`,
+      compact: `Row ${input.heldRowRef} held`,
+      guidance: "recheck with orchestrator_resume_row when verified · /orchestrator status",
       paused: false,
+      executionBusy: false,
       esc: "pass",
-    };
+    });
   }
   if (input.blockedReason) {
+    const label = orchestratorBlockedLabel(input.blockedReason);
     const reason = input.blockedReason.replace(/\s+/g, " ").trim().slice(0, 120);
-    return {
-      line: `Run blocked${reason ? ` — ${reason}` : ""} · /orchestrator retry starts a fresh child · /orchestrator status`,
-      compact: `Run blocked · /orchestrator retry`,
-      busy: false,
+    if (label === "Builder aborted") {
+      return compose({
+        state: label,
+        compact: label,
+        guidance: "ask me to continue · /orchestrator status",
+        paused: false,
+        executionBusy: false,
+        esc: "pass",
+      });
+    }
+    return compose({
+      state: `${label}${reason ? ` — ${reason}` : ""}`,
+      compact: label,
+      guidance: "ask me to continue · /orchestrator status",
       paused: false,
+      executionBusy: false,
       esc: "pass",
-    };
+    });
   }
   if (input.runPhase === "paused") {
-    return {
-      line: `Run paused — a warm child may still be held; /orchestrator resume continues it, ${FRESH_CMD} · /orchestrator status`,
-      compact: `Run paused · /orchestrator resume|retry`,
-      busy: false,
+    return compose({
+      state: "Run paused",
+      compact: "Run paused",
+      guidance: `prompts still reach the parent · Resume run (/orchestrator resume) · ${FRESH_CMD} · /orchestrator status`,
       paused: false,
+      executionBusy: false,
       esc: "pass",
-    };
+    });
   }
+  void tail;
+  void normalizeRootActivity;
   return undefined;
 }

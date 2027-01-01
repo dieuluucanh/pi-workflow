@@ -24,6 +24,9 @@ import {
   clampShellSeconds,
   normalizeShellLimits,
   type ShellLimits,
+  type ShellHazardResolution,
+  type ShellRestriction,
+  type ShellRestrictionProvenance,
   DEFAULT_SHELL_LIMITS,
 } from "./shell-guard.ts";
 import {
@@ -37,8 +40,10 @@ export const SHELL_GUARD_SETTINGS_KEY = "shellGuard";
 
 /** Env var used to carry a parent's limits into a spawned explorer child. */
 export const SHELL_GUARD_LIMITS_ENV = "PI_SHELL_GUARD_LIMITS";
-/** Set only for a child of a shell-quarantined execution. */
+/** Set only for a child of a shell-quarantined execution (legacy). */
 export const SHELL_GUARD_QUARANTINE_ENV = "PI_SHELL_GUARD_QUARANTINED";
+/** Bounded structured restrictions inherited by spawned children. */
+export const SHELL_GUARD_RESTRICTIONS_ENV = "PI_SHELL_GUARD_RESTRICTIONS";
 
 export type JsonObject = Record<string, unknown>;
 
@@ -259,6 +264,101 @@ export function encodeShellLimitsEnv(limits: ShellLimits): string {
   });
 }
 
+/**
+ * Serialize active restrictions to a spawned child without raw commands or
+ * secrets. Unknown/malformed child-envelope data is never treated as a
+ * grant. Overflow is never silently dropped: when active records exceed the
+ * bounded 32-entry envelope, a conservative overflow block is appended so
+ * the child stays blocked on everything the truncation could have carried.
+ */
+export function encodeShellGuardRestrictions(
+  restrictions: readonly ShellRestriction[],
+): string {
+  const limit = restrictions.length > 32 ? 31 : 32;
+  const kept = restrictions.slice(0, limit).map((r) => ({
+    provenance: r.provenance,
+    reason: String(r.reason ?? "").slice(0, 300),
+    scope: r.scope,
+    ...(r.workspaceId ? { workspaceId: r.workspaceId.slice(0, 500) } : {}),
+    ...(r.shellFamily ? { shellFamily: r.shellFamily.slice(0, 40) } : {}),
+    ...(r.operationKey ? { operationKey: r.operationKey.slice(0, 300) } : {}),
+    ...(r.commandHash ? { commandHash: r.commandHash.slice(0, 80) } : {}),
+    ...(typeof r.at === "number" ? { at: r.at } : {}),
+    ...(r.migratableReliability ? { migratableReliability: true } : {}),
+  }));
+  const dropped = restrictions.slice(limit);
+  if (dropped.length > 0) {
+    const hasOverflow = kept.some((r) => /capacity overflow/i.test(r.reason));
+    if (!hasOverflow) {
+      const ws = restrictions.find((r) => r.workspaceId)?.workspaceId;
+      kept.push({
+        provenance: "legacy-unknown",
+        reason:
+          "shell guard capacity overflow: more active restrictions exist than the child envelope can carry; a conservative block is inherited",
+        scope: ws ? "workspace" : "capability",
+        ...(ws ? { workspaceId: ws.slice(0, 500) } : {}),
+        at: Date.now(),
+      });
+    }
+  }
+  return JSON.stringify(kept);
+}
+
+export function decodeShellGuardRestrictions(
+  value: unknown,
+): ShellRestriction[] {
+  if (typeof value !== "string" || !value.trim()) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    if (!Array.isArray(parsed)) return [];
+    const validProvenance = new Set<ShellRestrictionProvenance>([
+      "authorization",
+      "inherited-authorization",
+      "executor-health",
+      "unconfirmed-cleanup",
+      "legacy-unknown",
+    ]);
+    const out: ShellRestriction[] = [];
+    for (const item of parsed.slice(0, 32)) {
+      if (!item || typeof item !== "object") continue;
+      const raw = item as Record<string, unknown>;
+      const provenance = raw.provenance as ShellRestrictionProvenance;
+      if (!validProvenance.has(provenance)) continue;
+      if (typeof raw.reason !== "string" || !raw.reason) continue;
+      const scope =
+        raw.scope === "operation" ||
+        raw.scope === "capability" ||
+        raw.scope === "workspace" ||
+        raw.scope === "resource"
+          ? raw.scope
+          : "capability";
+      out.push({
+        id: `env-${provenance}-${out.length + 1}`,
+        provenance,
+        reason: raw.reason.slice(0, 300),
+        scope,
+        ...(typeof raw.workspaceId === "string"
+          ? { workspaceId: raw.workspaceId.slice(0, 500) }
+          : {}),
+        ...(typeof raw.shellFamily === "string"
+          ? { shellFamily: raw.shellFamily.slice(0, 40) }
+          : {}),
+        ...(typeof raw.operationKey === "string"
+          ? { operationKey: raw.operationKey.slice(0, 300) }
+          : {}),
+        ...(typeof raw.commandHash === "string"
+          ? { commandHash: raw.commandHash.slice(0, 80) }
+          : {}),
+        at: typeof raw.at === "number" && Number.isFinite(raw.at) ? raw.at : Date.now(),
+        ...(raw.migratableReliability === true ? { migratableReliability: true } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 /** Parse an inherited snapshot. Malformed input is reported, not trusted. */
 export function decodeShellLimitsEnv(value: unknown): ParsedShellLimits {
   if (typeof value !== "string" || !value.trim()) {
@@ -342,11 +442,12 @@ const RESERVED_SCOPES = new Set(["global", "project"]);
 export type ParsedShellGuardCommand =
   | { action: "status" }
   | { action: "reset" }
+  | { action: "reconcile"; id: string }
   | { action: "limits"; limits: ShellLimits; scope: "global" | "project" }
   | { action: "error"; error: string };
 
 export const SHELL_GUARD_USAGE =
-  "Usage: /shell-guard [status] · limits <default-seconds> <max-seconds> [global|project] · reset";
+  "Usage: /shell-guard [status] · limits <default-seconds> <max-seconds> [global|project] · reset · reconcile <hazard-id>";
 
 function parseSecondsToken(token: string, label: string): number | string {
   if (!/^\d+$/.test(token)) {
@@ -385,6 +486,15 @@ export function parseShellGuardArgs(args: unknown): ParsedShellGuardCommand {
     }
     return { action: "reset" };
   }
+  if (sub === "reconcile") {
+    if (tokens.length !== 2 || !tokens[1]) {
+      return {
+        action: "error",
+        error: `reconcile needs exactly one hazard id from /shell-guard status. ${SHELL_GUARD_USAGE}`,
+      };
+    }
+    return { action: "reconcile", id: tokens[1]!.slice(0, 80) };
+  }
   if (sub === "limits") {
     const scope = tokens.includes("project") ? "project" : "global";
     const positional = tokens.slice(1).filter((t) => !RESERVED_SCOPES.has(t));
@@ -421,9 +531,10 @@ export function shellGuardArgumentCompletions(
   if (!/\s/.test(raw.trim()) && !/\s$/.test(raw)) {
     const partial = raw.trim().toLowerCase();
     const items: ArgumentCompletion[] = [
-      { value: "status", label: "status", description: "show effective limits and their source" },
+      { value: "status", label: "status", description: "show effective limits, hazards and next actions" },
       { value: "limits ", label: "limits", description: "set default and maximum seconds" },
       { value: "reset", label: "reset", description: "clear the request's failure budget" },
+      { value: "reconcile ", label: "reconcile", description: "retire one hazard by id after independent operator verification" },
     ].filter((item) => item.label.startsWith(partial));
     return items.length > 0 ? items : null;
   }
@@ -443,4 +554,163 @@ export function shellGuardArgumentCompletions(
     label: scope,
     description: scope === "project" ? "write <cwd>/.pi/settings.json" : "write ~/.pi/agent/settings.json",
   }));
+}
+
+// ── Durable hazard-resolution records (recovery plan step 4) ──────────
+//
+// Resolutions must OUTLIVE the branch snapshot: rewinding a session to a
+// point before a hazard was resolved must never resurrect it, and an
+// out-of-band durable record (keyed by the exact workspace + hazard) is the
+// only thing a rewind cannot roll back. The file is written atomically
+// (tmp + rename) with a `.bak` of the previous good copy; a torn main file
+// falls back to the backup instead of losing resolutions.
+
+export const SHELL_HAZARD_RESOLUTIONS_FILE = "shell-hazard-resolutions.json";
+const MAX_RESOLUTIONS_PER_WORKSPACE = 256;
+
+export interface ShellHazardResolutionsFile {
+  version: 1;
+  workspaces: Record<string, ShellHazardResolution[]>;
+  savedAt: number;
+}
+
+export function shellHazardResolutionsPath(agentDir: string): string {
+  return path.join(agentDir, SHELL_HAZARD_RESOLUTIONS_FILE);
+}
+
+function validResolution(item: unknown): item is ShellHazardResolution {
+  if (!item || typeof item !== "object") return false;
+  const raw = item as Record<string, unknown>;
+  if (typeof raw.hazardId !== "string" || !raw.hazardId) return false;
+  if (typeof raw.provenance !== "string" || !raw.provenance) return false;
+  if (typeof raw.at !== "number" || !Number.isFinite(raw.at)) return false;
+  return true;
+}
+
+function parseResolutionsFile(text: string): ShellHazardResolutionsFile | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const raw = parsed as Record<string, unknown>;
+    if (raw.version !== 1) return undefined;
+    const ws = raw.workspaces;
+    if (!ws || typeof ws !== "object" || Array.isArray(ws)) return undefined;
+    const workspaces: Record<string, ShellHazardResolution[]> = {};
+    for (const [key, value] of Object.entries(ws as Record<string, unknown>)) {
+      if (!key || !Array.isArray(value)) continue;
+      workspaces[key] = value
+        .filter(validResolution)
+        .slice(0, MAX_RESOLUTIONS_PER_WORKSPACE)
+        .map((item) => ({
+          hazardId: String(item.hazardId).slice(0, 200),
+          provenance: item.provenance as ShellHazardResolution["provenance"],
+          ...(typeof item.workspaceId === "string"
+            ? { workspaceId: String(item.workspaceId).slice(0, 500) }
+            : {}),
+          ...(typeof item.invocationId === "string"
+            ? { invocationId: String(item.invocationId).slice(0, 200) }
+            : {}),
+          at: item.at,
+          kind:
+            item.kind === "supervisor-proof" ||
+            item.kind === "operator-confirmation" ||
+            item.kind === "legacy-resolve"
+              ? item.kind
+              : "legacy-resolve",
+          evidenceDigest:
+            typeof item.evidenceDigest === "string"
+              ? String(item.evidenceDigest).slice(0, 80)
+              : "",
+          ...(typeof item.confirmedBy === "string"
+            ? { confirmedBy: String(item.confirmedBy).slice(0, 120) }
+            : {}),
+        }));
+    }
+    return {
+      version: 1,
+      workspaces,
+      savedAt: typeof raw.savedAt === "number" ? raw.savedAt : Date.now(),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Load durable resolutions. A torn/corrupt main file reconciles from the
+ * `.bak` copy; if both are unreadable the store starts empty (resolutions
+ * being unavailable never GRANTS anything — hazards stay enforced).
+ */
+export function loadShellHazardResolutions(
+  agentDir: string,
+): ShellHazardResolutionsFile {
+  const fp = shellHazardResolutionsPath(agentDir);
+  for (const candidate of [fp, `${fp}.bak`]) {
+    try {
+      if (!fs.existsSync(candidate)) continue;
+      const parsed = parseResolutionsFile(fs.readFileSync(candidate, "utf8"));
+      if (parsed) return parsed;
+    } catch {
+      /* try next candidate */
+    }
+  }
+  return { version: 1, workspaces: {}, savedAt: Date.now() };
+}
+
+/**
+ * Merge-and-save resolutions for one workspace. Never removes previously
+ * durable resolutions (they are additive and expire never); a failed write
+ * is reported so the caller can keep blocking instead of assuming success.
+ */
+export function saveShellHazardResolutions(
+  agentDir: string,
+  workspaceId: string,
+  resolutions: readonly ShellHazardResolution[],
+): { ok: boolean; error?: string } {
+  if (!workspaceId) return { ok: false, error: "missing workspace id" };
+  const fp = shellHazardResolutionsPath(agentDir);
+  try {
+    fs.mkdirSync(agentDir, { recursive: true });
+    const current = loadShellHazardResolutions(agentDir);
+    const merged = [...(current.workspaces[workspaceId] ?? [])];
+    for (const res of resolutions) {
+      if (!res || typeof res.hazardId !== "string" || !res.hazardId) continue;
+      if (merged.some((r) => r.hazardId === res.hazardId)) continue;
+      merged.push(res);
+    }
+    current.workspaces[workspaceId] = merged.slice(-MAX_RESOLUTIONS_PER_WORKSPACE);
+    const next: ShellHazardResolutionsFile = {
+      version: 1,
+      workspaces: current.workspaces,
+      savedAt: Date.now(),
+    };
+    // Verify the payload round-trips BEFORE touching durable storage.
+    const text = JSON.stringify(next);
+    if (!parseResolutionsFile(text)) {
+      return { ok: false, error: "serialized resolution store failed validation" };
+    }
+    const tmp = `${fp}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmp, text, "utf8");
+    if (fs.existsSync(fp)) {
+      try {
+        fs.copyFileSync(fp, `${fp}.bak`);
+      } catch {
+        /* backup is best-effort; the tmp+rename still stands */
+      }
+      fs.renameSync(tmp, fp);
+    } else {
+      fs.renameSync(tmp, fp);
+    }
+    // Verify the write is readable and parseable at its final path.
+    const verify = parseResolutionsFile(fs.readFileSync(fp, "utf8"));
+    if (!verify) {
+      return { ok: false, error: "post-write verification failed; hazard stays blocked" };
+    }
+    return { ok: true };
+  } catch (e: unknown) {
+    return {
+      ok: false,
+      error: e instanceof Error ? e.message : String(e),
+    };
+  }
 }

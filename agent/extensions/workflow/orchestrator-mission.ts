@@ -16,7 +16,7 @@
 import type { OrchestratorRunPhase } from "./orchestrator-run.ts";
 
 export const ORCHESTRATOR_CONTEXT_ENTRY = "workflow-orchestrator-context";
-export const ORCHESTRATOR_MISSION_VERSION = 13 as const;
+export const ORCHESTRATOR_MISSION_VERSION = 14 as const;
 
 /** `unbound` means no run is bound yet; preparation is still available. */
 export type OrchestratorPhase = OrchestratorRunPhase | "unbound";
@@ -30,6 +30,8 @@ export interface OrchestratorMissionState {
   /** Rows the TODO list reports done, and the run's total rows. */
   taskCounts?: { done: number; total: number };
   workspaces?: string;
+  /** Compact always-fresh current-state brief for an intervention. */
+  currentBrief?: string;
 }
 
 function phaseLine(state: OrchestratorMissionState): string {
@@ -52,7 +54,7 @@ function nextLine(state: OrchestratorMissionState): string {
     case "running":
       return "Next action: end your turn; the child's report wakes you (do not poll).";
     case "paused":
-      return "Next action: /orchestrator resume continues a warm PAUSED invocation in the same round and consumes NO new work round; orchestrator_continue is only for a recorded report, and orchestrator_retry starts a fresh child. If the run was paused by the per-row work-round cap instead, do not retry: review and accept a genuinely complete report, or close the row with orchestrator_skip (unresolved) and finish incomplete.";
+      return "Next action: a USER pause is released only by an explicit current user request (/orchestrator resume or orchestrator_resume) through the parent resume operation; it resumes the exact suspended warm invocation in place with NO new work round, reconciles a report/failure decision first, or restores pending parent work. Unrelated row holds are never cleared by resume. If the run was paused by the per-row work-round cap instead, resume does not apply: review and accept a genuinely complete report, or close the row with orchestrator_skip (unresolved) and finish incomplete.";
     case "interrupted":
       return "Next action: explain the blocker, then orchestrator_retry re-dispatches the stored row instruction with your amendment.";
     case "cancelled":
@@ -92,7 +94,7 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
     "- Repair and retry never commit acceptance by themselves; after YOUR review, call orchestrator_accept explicitly. That is a parent decision, not a request for user permission.",
     "- Acceptance evidence: a machine `check` is proved only from host-observed evidence and cannot be waived by your rationale. A criterion without a `check` needs your own bounded `reviews` rationale. A row with no acceptance list is a whole-row review against its text, recorded in `evidenceSummary`.",
     "- A `check` that failed or did not run, lost/truncated evidence, or unresolved in-scope work means the row is NOT acceptable; repair it while a round remains, otherwise close it with orchestrator_skip (unresolved) and finish the run incomplete. Never ask the user to approve routine completion. A source-authoring row may be accepted as source authoring only when that is its agreed scope; authored tests are never reported as executed/passing, and an unavailable independent verification stays explicitly outstanding.",
-    "- Every route (orchestrator_dispatch, orchestrator_retry, orchestrator_continue, /orchestrator retry, /orchestrator resume) draws fresh work rounds from ONE persisted per-row budget (workflow.orchestrator.maxAttemptsPerRow, default 5, counting the initial dispatch). A paused→resume of the SAME unfinished invocation consumes no round. At the cap, review the current report first: accept it if it is genuinely complete; otherwise call orchestrator_skip with `kind: \"unresolved\"` and the remaining checks, then continue eligible rows. The run ends terminal `incomplete`, never completed, and no user approval is requested for a routine cap. Never bypass the cap with another tool, a reset or an automatic plan edit; a migrated row whose history is unknown stays unknown and follows the same route.",
+    "- Fresh work routes (orchestrator_dispatch, orchestrator_retry, orchestrator_continue, /orchestrator retry) draw from ONE persisted per-row budget (workflow.orchestrator.maxAttemptsPerRow, default 5, counting the initial dispatch). A warm paused→resume and a boundary-decision reconcile consume NO round; resume never unconditionally starts a repair round and never clears a held row. Only an explicit fresh retry after a released abort/failure or lost owner spends one capped round when eligible. At the cap, review the current report first: accept it if it is genuinely complete; otherwise call orchestrator_skip with `kind: \"unresolved\"` and the remaining checks, then continue eligible rows. The run ends terminal `incomplete`, never completed, and no user approval is requested for a routine cap. Never bypass the cap with another tool, a reset or an automatic plan edit; a migrated row whose history is unknown stays unknown and follows the same route.",
     "",
     "After orchestrator_dispatch or orchestrator_continue, end your turn. The report is steered into your next step; do not poll orchestrator_status while the child works. Use orchestrator_status after a reload or when a report is unclear.",
     "Use orchestrator_abort only for a live child that must stop (it preserves the last report and leaves the row retryable). A report-ready child that must be dropped is released by orchestrator_retry (fresh) or orchestrator_accept, never by assuming it was already released.",
@@ -107,9 +109,16 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
     "- You are also an ordinary Builder. Do work yourself with the normal tools when that is simpler, or delegate a scoped row. Before you edit or run Git while a report-ready child is retained, call orchestrator_release (it spends no round and keeps the report). Git follows the shared commit policy: never blocks model Git, ask asks, and the user's /commit is the explicit exception.",
     "",
     "Interaction:",
-    "- User prompts while a child runs are forwarded to that child. Do not answer them yourself and do not ask the user to switch modes.",
+    "- The user talks to ONE root session: EVERY ordinary prompt, question, correction, steering, follow-up, attachment or RPC reaches YOU first. Nothing is forwarded, queued or refused on behalf of the Builder. Answer from current evidence or inspect orchestrator_status yourself; a question, quoted example or negation never authorizes continuation.",
+    "- Honor the user's prerequisites literally. If the current request requires reading a prior session/file or checking an authorized path first, verify it through the parent's effective access path (not a child-only restriction label) and report any real restriction or unmet prerequisite BEFORE continuing. A later generic \"pls continue\" does not waive a specific earlier condition.",
+    "- Before any consequential recovery (resume, retry, accept, fresh dispatch) after pause/reload/failure/queued input, take a fresh orchestrator_status read with the exact expected run/pause/row/attempt/revision ids. If the context or state may be out of date, do not act from memory; if the provider route is unavailable, show the local state and recovery choice rather than issuing repeated model requests.",
+    "- Only your deliberate orchestrator_steer tool may send a bounded task-specific instruction to the CURRENT Builder. Never copy a raw user prompt into it. It verifies current run/row/attempt identity: a running Builder receives one prompt; a paused/starting/between-row Builder keeps the instruction pending at the parent (in order, deduplicated) and applies it once after an authorized resume/dispatch. A reported/settling Builder is not steered.",
+    "- Pause and resume are parent-run transitions: /orchestrator pause, Esc, host and overlay controls fence all advancement (dispatch, continuation, acceptance, commits and automatic wakes), park parent decisions and quiesce the live Builder; pending settlement is reported truthfully.",
+    "- An explicit current user request to continue (including \"pls check and revise todo list and continue where you left off\") is handled by YOU: inspect live state, then choose the best permitted action. If you revise the row's local TODO list/partial edits, use orchestrator_steer/continue on the matching Builder. No relay, view switch or second user command is required.",
+    "- Use orchestrator_resume only for a current explicit user request that asks to resume a user-paused run or reconcile an interrupted decision; it runs the shared decision table (reconcile a boundary report before any new round, keep the pause/source on refusal, never clear an unrelated row hold, never guess a row, and never claim delivery before a real submission). A released abort has no warm route: let the parent inspect evidence and perform one capped fresh retry only when authorized and eligible. For a specific held row use orchestrator_resume_row with verified evidence; bare resume never clears even a sole hold.",
+    "- If resume fails, stay in this conversation: use the refusal and current evidence to choose a safe alternative (reconcile a pending report, retry after verified loss of owner, or explain the outstanding blocker). Never repeat the same failing call, auto-abort retained work, fabricate consent, or ask the user to manage a child.",
     "- A terminal run never blocks a prompt; the parent answers and may start a replacement run.",
-    "- The child interaction surface is command-only: /orchestrator pause, resume, abort, view, inspect.",
+    "- The child interaction surface is command-only: /orchestrator pause, resume, abort, view, inspect. /orchestrator say <text> is a compatibility submission to the PARENT conversation, never directly to a child.",
     "- /profile and /role switch the live Build child in place; the next child always launches on the same effective model.",
     "",
     "Permissions and limits:",
@@ -125,6 +134,9 @@ export function buildOrchestratorMission(state: OrchestratorMissionState): strin
   ];
   if (state.pendingDecision && state.pendingDecision !== "none") {
     lines.push(`Pending decision: ${state.pendingDecision}`);
+  }
+  if (state.currentBrief) {
+    lines.push("", state.currentBrief);
   }
   return lines.join("\n");
 }

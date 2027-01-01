@@ -247,7 +247,13 @@ function checkImports(dir, pkg, errors) {
 function checkScripts(dir, pkg, errors) {
   for (const script of ["typecheck", "test"]) {
     if (!pkg.scripts?.[script]) continue;
-    const res = runNpm(["run", script], dir);
+    // The full workflow test suite runs several thousand integration tests and
+    // legitimately exceeds the generic 180s tool timeout.
+    const res = runNpm(
+      ["run", script],
+      dir,
+      script === "test" ? { timeout: 900_000 } : {},
+    );
     if (res.status !== 0) {
       errors.push(
         `\`npm run ${script}\` failed:\n${tail(`${res.stdout ?? ""}\n${res.stderr ?? ""}`, 80)}`,

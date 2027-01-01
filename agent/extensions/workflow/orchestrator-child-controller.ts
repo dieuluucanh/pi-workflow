@@ -34,6 +34,41 @@ import {
 } from "./orchestrator-evidence.ts";
 import type { TodoItem } from "./utils.ts";
 import type { OrchestratorFailureKind } from "./orchestrator-run.ts";
+import type { NestedRunPortLease } from "./director-nested-run-port.ts";
+import { requestChildStop } from "./child-session-control.ts";
+import {
+  createStallWatch,
+  DEFAULT_STALL_TIMEOUT_MS,
+  type StallTimerFactory,
+  type StallWatch,
+} from "./stall-watch.ts";
+import type { PerfRecorder, PerfSpan } from "./orchestrator-perf.ts";
+
+/**
+ * The one deadline-nudge text. It names the observed progress and the row's
+ * outstanding checks, and it explicitly does NOT treat a quiet model or a
+ * running check as failure. Pure so a test can assert the composition without
+ * waiting on a timer.
+ */
+export function formatDeadlineNudge(input: {
+  leftSeconds: number;
+  activeSeconds: number;
+  progressAgeSeconds?: number;
+  advisory?: string;
+}): string {
+  const progress =
+    input.progressAgeSeconds === undefined
+      ? "no progress observed yet"
+      : `last observed progress ${input.progressAgeSeconds}s ago`;
+  return [
+    `[deadline] About ${input.leftSeconds}s remain in this work round (active ${input.activeSeconds}s; ${progress}).`,
+    input.advisory ? input.advisory : "",
+    "A quiet model or a check that is still running is NOT a failure.",
+    "Do not start another broad suite and do not replace a broad required check with a narrower one; prefer recording your report with the evidence you already have, or run one targeted check, then settle.",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
 
 export type OrchestratorChildPhase =
   | "idle"
@@ -119,8 +154,6 @@ export interface OrchestratorChildState {
   settlingAt?: number;
   /** Bounded policy refusals the child hit (commit/folder/write/read/shell). */
   policyRefusals?: string[];
-  /** Absolute end of the current attempt's active execution budget. */
-  deadlineAt?: number;
   /** When the post-report warm retention started (phase `reported`). */
   reportedAt?: number;
   /** When the warm retention expires and the child is released. */
@@ -282,10 +315,18 @@ export interface OrchestratorChildPorts {
     cwd?: string;
     workspace?: { id: string; root: string };
     repair?: string;
+    /** A warm re-prompt keeps the child's task-local TODO list. */
+    warm?: boolean;
   }) => string;
   onOps?: (ops: OrchestratorChildOp[]) => void;
   onState?: (state: OrchestratorChildState) => void;
   onSettled?: (input: ChildSettledInput) => void | Promise<void>;
+  /**
+   * Called only after the report was persisted AND the controller entered
+   * `reported` (or settled idle) for the same generation. Parent wake
+   * delivery belongs here so a fast listener never observes `settling`.
+   */
+  onReported?: (input: ChildSettledInput) => void | Promise<void>;
   onError?: (input: {
     taskId: string;
     attemptId: string;
@@ -313,7 +354,25 @@ export interface OrchestratorChildPorts {
    */
   desiredModel?: () => { provider: string; id: string; thinking?: string } | undefined;
   now?: () => number;
+  /** Test seam; production uses a real unref'ed Timeout. */
+  setTimer?: StallTimerFactory;
+  /** Silence bound for one Build turn; never a total-turn deadline. */
+  stallTimeoutMs?: number;
+  /** The session's effective shell cap; the window never undercuts it. */
+  shellMaxTimeoutSeconds?: number;
+  /** Legacy total-turn budget: accepted for compatibility, inert under the stall watch. */
   timeoutMs?: number;
+  /**
+   * Bounded, read-only text naming the row's OUTSTANDING required checks. The
+   * controller composes it with its own progress/elapsed facts; it never
+   * classifies a check itself and never fails a running or quiet child.
+   */
+  deadlineAdvisory?: () => string | undefined;
+  /**
+   * Optional, default-off performance recorder. The controller only calls it;
+   * it never constructs one and never depends on the eval harness.
+   */
+  perf?: PerfRecorder;
   maxToolCalls?: number;
   /** Bound on recording a settle report before the child is failed/released. */
   settleReportTimeoutMs?: number;
@@ -323,6 +382,12 @@ export interface OrchestratorChildPorts {
 
 export interface OrchestratorChildController {
   state(): OrchestratorChildState;
+  /**
+   * The live/prepared Build session's nested-run lease, when it has one. The
+   * owning Orchestrator instance uses it to publish this Build child in its
+   * own topology and to route a scoped pause/resume hop by hop.
+   */
+  nestedRunLease?(): NestedRunPortLease | undefined;
   /**
    * Read-only evidence for a stop recheck. It describes what this controller
    * still owns for the exact persisted intent; it never mutates the run,
@@ -516,7 +581,8 @@ export function createOrchestratorChildController(
   ports: OrchestratorChildPorts,
 ): OrchestratorChildController {
   const now = ports.now ?? (() => Date.now());
-  const timeoutMs = ports.timeoutMs ?? DEFAULT_CHILD_TIMEOUT_MS;
+  const perf = ports.perf;
+  const stallTimeoutMs = ports.stallTimeoutMs ?? DEFAULT_STALL_TIMEOUT_MS;
   const maxToolCalls = ports.maxToolCalls ?? MAX_CHILD_TOOL_CALLS;
   const settleReportTimeoutMs =
     typeof ports.settleReportTimeoutMs === "number" &&
@@ -548,14 +614,29 @@ export function createOrchestratorChildController(
   let observedCommands: ObservedCommand[] = [];
   /** Successful write/edit calls, so a plain root still has audited mutations. */
   let observedMutations: ObservedMutation[] = [];
+  /** All observed mutation outcomes, including ones omitted by retention. */
+  let observedMutationTotal = 0;
+  /** Started write/edit calls, keyed by host call identity. */
+  let pendingMutations: Array<{ key: string; tool: string; path: string }> = [];
+  /** Duplicate end events for a real call identity never double-count. */
+  const seenMutationEnds = new Set<string>();
   /** Monotonic fallback identity for an event without a toolCallId. */
   let commandSequence = 0;
+  let mutationSequence = 0;
+  const MAX_RETAINED_MUTATIONS = 100;
   let toolCalls = 0;
   let summary = "";
+  /** Final assistant error observed without a following retry event. */
+  let terminalProviderError: string | undefined;
   let startedAt = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  /** One bounded, pre-deadline nudge per round. */
-  let preDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Activity watch for the current round; canceled on pause/settle. */
+  let stallWatch: StallWatch | undefined;
+  /** Open recorded tool spans, keyed by the host's real call identity. */
+  const openToolSpans = new Map<string, PerfSpan>();
+  /** The provider retry span for the CURRENT backoff, if one was recorded. */
+  let retryPerfSpan: PerfSpan | undefined;
+  /** Last observed child progress (a finished tool or a completed turn). */
+  let lastProgressAt: number | undefined;
   /**
    * Post-report warm-retention timer. Captures the generation AND the attempt
    * id, so a stale callback can never release a newer continue round.
@@ -568,10 +649,7 @@ export function createOrchestratorChildController(
    */
   let pauseState: "none" | "requested" | "settled" = "none";
   let pauseWaiters: Array<(settled: boolean) => void> = [];
-  /** Remaining ACTIVE execution budget; paused wall time is excluded. */
-  let remainingMs = timeoutMs;
-  let deadlineStartedAt: number | undefined;
-  let deadlineGen = -1;
+
   let queuedNote: string | undefined;
   /** The last row input, so a re-prompt targets the same root. */
   let lastInput: CreateChildInput | undefined;
@@ -606,11 +684,19 @@ export function createOrchestratorChildController(
     const target = child ?? prepared?.child;
     const read = target?.stats;
     if (!read) return;
+    const statReadStartedAt = perf?.enabled ? now() : 0;
     let stats: ChildRuntimeStats | undefined;
     try {
       stats = read.call(target);
     } catch {
+      perf?.record("stats.read", { durationMs: 0, reason: "unsupported" });
       return;
+    }
+    if (perf?.enabled) {
+      perf.record("stats.read", {
+        durationMs: Math.max(0, now() - statReadStartedAt),
+        count: 1,
+      });
     }
     if (!stats) return;
     const key = JSON.stringify(stats);
@@ -772,10 +858,10 @@ export function createOrchestratorChildController(
       },
       mutations,
       mutationRetention: {
-        observed: mutations.length,
+        observed: observedMutationTotal,
         retained: mutations.length,
-        omitted: 0,
-        truncated: false,
+        omitted: Math.max(0, observedMutationTotal - mutations.length),
+        truncated: observedMutationTotal > mutations.length,
       },
       skipped: retainedSkipped.checks,
       skippedRetention: {
@@ -791,8 +877,32 @@ export function createOrchestratorChildController(
     pendingCommands = [];
     observedCommands = [];
     observedMutations = [];
+    observedMutationTotal = 0;
+    pendingMutations = [];
+    seenMutationEnds.clear();
     policyRefusalFacts = [];
+    terminalProviderError = undefined;
     commandSequence = 0;
+    mutationSequence = 0;
+  };
+
+  const mutationPathFromArgs = (rawArgs: unknown): string => {
+    if (!rawArgs || typeof rawArgs !== "object") return "";
+    const args = rawArgs as Record<string, unknown>;
+    const raw = args.path ?? args.file ?? args.filePath ?? args.file_path;
+    return typeof raw === "string" ? raw.trim() : "";
+  };
+
+  /** Remember a started write/edit call; its end may omit arguments. */
+  const noteMutationStart = (event: Record<string, unknown>): void => {
+    const tool = typeof event.toolName === "string" ? event.toolName : "";
+    if (tool !== "write" && tool !== "edit") return;
+    const path = mutationPathFromArgs(event.args);
+    if (!path) return;
+    const callId = typeof event.toolCallId === "string" ? event.toolCallId.trim() : "";
+    mutationSequence += 1;
+    const key = callId || `${tool}@${mutationSequence}`;
+    pendingMutations.push({ key, tool, path });
   };
 
   /** Remember a started shell call so its end can be matched by identity. */
@@ -835,8 +945,37 @@ export function createOrchestratorChildController(
       observedCommands.push(commandFromEnd(entry.pending, event, now()));
       return;
     }
-    const mutation = mutationFromEnd(event, now());
-    if (mutation) observedMutations.push(mutation);
+    if (tool !== "write" && tool !== "edit") return;
+    const callId = typeof event.toolCallId === "string" ? event.toolCallId.trim() : "";
+    if (callId && seenMutationEnds.has(callId)) return;
+    let index = -1;
+    if (callId) {
+      index = pendingMutations.findIndex((entry) => entry.key === callId);
+    }
+    if (index < 0) {
+      for (let cursor = pendingMutations.length - 1; cursor >= 0; cursor -= 1) {
+        if (pendingMutations[cursor]?.tool === tool) {
+          index = cursor;
+          break;
+        }
+      }
+    }
+    const pending = index >= 0 ? pendingMutations.splice(index, 1)[0] : undefined;
+    const endPath = mutationPathFromArgs(event.args);
+    const path = endPath || pending?.path || "";
+    if (callId) seenMutationEnds.add(callId);
+    // A blocked/errored/cancelled call is not a successful mutation. A path
+    // from neither end arguments nor a matching start stays unproved unknown.
+    const mutation = mutationFromEnd(
+      { ...event, ...(path ? { args: { path } } : {}) },
+      now(),
+    );
+    if (!mutation) return;
+    observedMutations.push(mutation);
+    observedMutationTotal += 1;
+    if (observedMutations.length > MAX_RETAINED_MUTATIONS) {
+      observedMutations.splice(0, observedMutations.length - MAX_RETAINED_MUTATIONS);
+    }
   };
 
   /** Remember a refusal without letting a retry loop unbounded the list. */
@@ -850,15 +989,8 @@ export function createOrchestratorChildController(
   };
 
   const clearTimer = (): void => {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-      timer = undefined;
-    }
-    if (preDeadlineTimer !== undefined) {
-      clearTimeout(preDeadlineTimer);
-      preDeadlineTimer = undefined;
-    }
-    deadlineStartedAt = undefined;
+    stallWatch?.cancel();
+    stallWatch = undefined;
   };
 
   /** Cancel the warm-retention timer; never touches the held child. */
@@ -916,86 +1048,60 @@ export function createOrchestratorChildController(
   };
 
   /**
-   * Freeze the execution deadline while paused. The remaining budget is kept,
-   * so repeated pause/resume neither expires a warm child nor resets the
-   * execution budget indefinitely.
-   */
-  const suspendDeadline = (): void => {
-    if (
-      timer !== undefined &&
-      deadlineStartedAt !== undefined &&
-      deadlineGen === generation
-    ) {
-      remainingMs = Math.max(
-        1_000,
-        remainingMs - Math.max(0, now() - deadlineStartedAt),
-      );
-    }
-    clearTimer();
-  };
-
-  /**
-   * Arm the execution deadline.
+   * Arm the activity watch for the current round.
    *
-   * `unref()`ed: the deadline is an enforcement budget, not work, so it must
-   * never keep the process alive on its own (headless runs, tests, shutdown
-   * after the last row). The child's own streaming keeps the loop alive while
-   * there is real work.
+   * The watch fires only after a full silence window with no child event. It is
+   * not a total-turn deadline: a productive child may run for as long as it
+   * keeps working. A pause cancels the watch; resume re-arms it with a fresh
+   * window, so paused wall time never accumulates.
    */
-  const armDeadline = (gen: number): void => {
+  const armStallWatch = (gen: number): void => {
     clearTimer();
-    if (remainingMs <= 0) return;
-    deadlineStartedAt = now();
-    deadlineGen = gen;
-    publish({ deadlineAt: deadlineStartedAt + remainingMs });
-    timer = setTimeout(() => {
-      if (gen !== generation || settledOnce) return;
-      if (state.phase === "paused") return;
-      expectedAbort = "abort";
-      void child?.abort();
-      release();
-      fail(`the child did not finish within ${Math.round(timeoutMs / 1000)}s`, {
-        kind: "execution_timeout",
-      });
-    }, remainingMs);
-    // One bounded nudge at 75 % of the budget: prefer reporting current
-    // evidence or one targeted check over starting another broad suite.
-    const leadMs = Math.floor(remainingMs * 0.75);
-    if (leadMs > 0 && remainingMs - leadMs > 5_000) {
-      preDeadlineTimer = setTimeout(() => {
+    stallWatch = createStallWatch({
+      timeoutMs: stallTimeoutMs,
+      ...(ports.shellMaxTimeoutSeconds === undefined
+        ? {}
+        : { shellMaxTimeoutSeconds: ports.shellMaxTimeoutSeconds }),
+      now,
+      ...(ports.setTimer === undefined ? {} : { setTimer: ports.setTimer }),
+      warnAtFraction: 0.75,
+      onWarning: () => {
         if (gen !== generation || settledOnce) return;
         if (state.phase !== "running") return;
-        const left = Math.max(0, Math.round((remainingMs - leadMs) / 1000));
+        const minutes = Math.round(stallTimeoutMs / 60_000);
+        const progressAge =
+          lastProgressAt === undefined
+            ? undefined
+            : Math.max(0, Math.round((now() - lastProgressAt) / 1000));
+        const advisory = ports.deadlineAdvisory?.();
         ops([
           {
             op: "new",
             kind: "notice",
-            text: `deadline: about ${left}s remain; prefer a report or one targeted check`,
+            text: `no activity for most of the ${minutes}m window${advisory ? `; ${advisory}` : ""}; prefer a report or one targeted check`,
           },
         ]);
         void child
           ?.prompt(
-            `[deadline] About ${left}s remain in this work round. Do not start another broad suite. Prefer recording your report with the evidence you already have, or run one narrow targeted check, then settle.`,
+            `[stall] No child activity has been observed for most of the ${minutes}-minute silence window${progressAge === undefined ? "" : ` (last observed progress ${progressAge}s ago)`}.${advisory ? ` ${advisory}` : ""} Do not start another broad suite. Prefer recording your report with the evidence you already have, or run one narrow targeted check, then settle.`,
           )
           .catch(() => undefined);
-      }, leadMs);
-      // SAFETY: a Node Timeout may expose unref(); a non-Node host may return
-      // a numeric handle, so the optional call is guarded.
-      const leadHandle = preDeadlineTimer as unknown as { unref?: () => void };
-      try {
-        leadHandle.unref?.();
-      } catch {
-        /* display-only */
-      }
-    }
-    // SAFETY: Node's Timeout carries `unref()`; the DOM-style numeric handle a
-    // non-Node host may return does not, and the optional call keeps it safe.
-    const handle = timer as unknown as { unref?: () => void };
-    try {
-      handle.unref?.();
-    } catch {
-      /* an unref refusal must not break the deadline */
-    }
+      },
+      onStall: () => {
+        if (gen !== generation || settledOnce) return;
+        if (state.phase === "paused") return;
+        expectedAbort = "abort";
+        void child?.abort();
+        release();
+        perf?.record("run.outcome", { count: 1, reason: "timeout" });
+        fail(
+          `the child produced no activity for ${Math.round(
+            stallTimeoutMs / 60_000,
+          )} minutes`,
+          { kind: "stalled" },
+        );
+      },
+    });
   };
 
   /** Unsubscribe the current listener; the session may stay warm. */
@@ -1168,8 +1274,8 @@ export function createOrchestratorChildController(
    * thing that ends retention; generation/attempt fencing makes it a no-op for
    * any newer round.
    */
-  const settleReported = (gen: number): void => {
-    if (gen !== generation) return;
+  const settleReported = (gen: number): boolean => {
+    if (gen !== generation) return false;
     const attemptId = state.attemptId;
     unsubscribeEvents();
     if (!child) {
@@ -1179,9 +1285,16 @@ export function createOrchestratorChildController(
         pausePending: false,
         retrying: false,
       });
-      return;
+      return true;
     }
     const at = now();
+    perf?.record("child.report", {
+      count: 1,
+      refs: {
+        ...(attemptId ? { attemptId } : {}),
+        ...(state.ref ? { rowRef: state.ref } : {}),
+      },
+    });
     publish({
       phase: "reported",
       settlingAt: undefined,
@@ -1192,11 +1305,16 @@ export function createOrchestratorChildController(
       lastRelease: undefined,
     });
     if (attemptId) armContinueTimer(gen, attemptId);
+    return true;
   };
 
   const finish = (): void => {
     if (settledOnce || failedOnce) return;
     settledOnce = true;
+    perf?.record("run.outcome", {
+      count: 1,
+      ...(state.ref ? { refs: { rowRef: state.ref } } : {}),
+    });
     clearTimer();
     const gen = generation;
     publish({
@@ -1210,21 +1328,20 @@ export function createOrchestratorChildController(
     const todos = snapshotTodos();
     const refusals = snapshotPolicyRefusals();
     const evidence = snapshotEvidence("unknown");
-    const settleReport = Promise.resolve(
-      ports.onSettled?.({
-        taskId,
-        attemptId,
-        summary: summary || "(no final summary)",
-        toolCalls,
-        durationMs: Math.max(0, now() - startedAt),
-        todos,
-        policyRefusals: refusals,
-        evidence,
-        ...(priorPolicyFacts.length > 0
-          ? { priorPolicyFacts: [...priorPolicyFacts] }
-          : {}),
-      }),
-    );
+    const settledInput: ChildSettledInput = {
+      taskId,
+      attemptId,
+      summary: summary || "(no final summary)",
+      toolCalls,
+      durationMs: Math.max(0, now() - startedAt),
+      todos,
+      policyRefusals: refusals,
+      evidence,
+      ...(priorPolicyFacts.length > 0
+        ? { priorPolicyFacts: [...priorPolicyFacts] }
+        : {}),
+    };
+    const settleReport = Promise.resolve(ports.onSettled?.(settledInput));
     // A stuck persistence/UI port must never wedge the run in `settling`: the
     // dispatch guard would refuse the next row forever. Bound the report and
     // fail honestly if it cannot be recorded.
@@ -1244,7 +1361,18 @@ export function createOrchestratorChildController(
       (settleTimer as unknown as { unref?: () => void }).unref?.();
     });
     void Promise.race([settleReport, reportDeadline])
-      .then(() => settleReported(gen))
+      .then(() => {
+        // Persist first, then publish `reported`, and only then let the parent
+        // observe the report. A generation change during persistence fences
+        // both the state transition and the parent wake.
+        if (!settleReported(gen)) return;
+        try {
+          const delivered = Promise.resolve(ports.onReported?.(settledInput));
+          void delivered.catch(() => undefined);
+        } catch {
+          /* wake delivery must never rewrite a recorded report */
+        }
+      })
       .catch((error: unknown) => {
         if (gen !== generation) return;
         fail(error instanceof Error ? error.message : String(error), {
@@ -1262,13 +1390,32 @@ export function createOrchestratorChildController(
     const event =
       raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
     const type = typeof event.type === "string" ? event.type : "";
+    // Every child event is forward motion: renew the silence window before any
+    // handler can settle/abort the round.
+    stallWatch?.note();
     if (type === "tool_execution_start") {
       const name = typeof event.toolName === "string" ? event.toolName : "tool";
       const label = formatActionLabel(name, event.args);
       publish({ lastTool: label });
       ops([{ op: "new", kind: "tool", text: `▸ ${label}` }]);
       toolCalls += 1;
+      if (perf?.enabled) {
+        const toolCallId =
+          typeof event.toolCallId === "string" ? event.toolCallId : "";
+        if (toolCallId) {
+          openToolSpans.set(
+            toolCallId,
+            perf.begin("tool.call", {
+              refs: {
+                ...(state.ref ? { rowRef: state.ref } : {}),
+                ...(state.attemptId ? { attemptId: state.attemptId } : {}),
+              },
+            }),
+          );
+        }
+      }
       noteCommandStart(event);
+      noteMutationStart(event);
       if (toolCalls > maxToolCalls) {
         expectedAbort = "abort";
         void child.abort();
@@ -1282,6 +1429,16 @@ export function createOrchestratorChildController(
     if (type === "tool_execution_end") {
       const name = typeof event.toolName === "string" ? event.toolName : "tool";
       const failed = event.isError === true;
+      if (perf?.enabled) {
+        const toolCallId =
+          typeof event.toolCallId === "string" ? event.toolCallId : "";
+        const span = toolCallId ? openToolSpans.get(toolCallId) : undefined;
+        if (span && toolCallId) {
+          openToolSpans.delete(toolCallId);
+          span.end(failed ? "failed" : "ok");
+        }
+      }
+      lastProgressAt = now();
       noteCommandEnd(event);
       ops([
         {
@@ -1292,8 +1449,23 @@ export function createOrchestratorChildController(
       ]);
       if (name === "workflow_todo") {
         const result = event.result as { details?: { todos?: unknown } } | undefined;
-        const todos = asTodoItems(result?.details?.todos);
-        if (todos.length > 0) publish({ todos });
+        const rawTodos = result?.details?.todos;
+        // Omitted or malformed snapshots must not clear the list; an explicit
+        // validated array (including []) is authoritative.
+        const validSnapshot =
+          Array.isArray(rawTodos) &&
+          rawTodos.length <= 100 &&
+          rawTodos.every(
+            (item) =>
+              item &&
+              typeof item === "object" &&
+              !Array.isArray(item) &&
+              typeof (item as { text?: unknown }).text === "string" &&
+              String((item as { text?: unknown }).text).trim().length > 0,
+          );
+        if (validSnapshot) {
+          publish({ todos: asTodoItems(rawTodos) });
+        }
       } else if (failed) {
         const text = toolErrorText(event.result);
         if (text && isPolicyRefusal(text)) notePolicyRefusal(text);
@@ -1310,18 +1482,45 @@ export function createOrchestratorChildController(
       }
       return;
     }
+    if (type === "message_end") {
+      const message = event.message as Record<string, unknown> | undefined;
+      if (message?.role === "assistant") {
+        const stopReason = typeof message.stopReason === "string" ? message.stopReason : "";
+        if (stopReason === "error") {
+          terminalProviderError =
+            typeof message.errorMessage === "string" && message.errorMessage.trim()
+              ? message.errorMessage
+              : "provider error";
+        } else if (stopReason === "stop" || stopReason === "toolUse" || stopReason === "length") {
+          terminalProviderError = undefined;
+        }
+      }
+      return;
+    }
     if (type === "agent_end") {
+      const messages = Array.isArray(event.messages)
+        ? (event.messages as Array<Record<string, unknown>>)
+        : [];
+      const lastAssistant = [...messages].reverse().find((m) => m?.role === "assistant");
+      const stopReason = typeof lastAssistant?.stopReason === "string" ? lastAssistant.stopReason : "";
+      if (stopReason === "error") {
+        terminalProviderError =
+          typeof lastAssistant?.errorMessage === "string" && lastAssistant.errorMessage.trim()
+            ? lastAssistant.errorMessage
+            : terminalProviderError ?? "provider error";
+      } else if (stopReason === "stop" || stopReason === "toolUse" || stopReason === "length") {
+        terminalProviderError = undefined;
+      }
       const text = assistantText(event.messages);
       if (text) summary = text;
+      lastProgressAt = now();
       refreshStats();
       return;
     }
-    if (type === "message_end" || type === "entry_appended") {
-      // Usage/model changes arrive here; `refreshStats` dedupes so a busy run
-      // does not repaint on every entry.
-      refreshStats();
-      return;
-    }
+    // `message_end` / `entry_appended` are NOT a stats boundary: `getSessionStats`
+    // is O(entries), so a busy child used to probe it on every entry. Reads are
+    // bounded to model change, a completed turn, settlement and an explicit
+    // caller; the publish dedupe below still prevents redundant repaints.
     if (type === "agent_settled") {
       refreshStats();
       if (pauseState !== "none") {
@@ -1337,14 +1536,34 @@ export function createOrchestratorChildController(
         expectedAbort = undefined;
         return;
       }
+      // An error-only assistant message followed by settlement (hosts without
+      // auto_retry_end, or a non-retryable error) must fail exactly once, not
+      // become a settled completion report.
+      if (terminalProviderError) {
+        expectedAbort = "abort";
+        release();
+        fail(`provider error: ${terminalProviderError.slice(0, 400)}`, {
+          kind: "provider",
+        });
+        return;
+      }
       finish();
       return;
     }
     if (type === "auto_retry_start") {
       const message = typeof event.errorMessage === "string" ? event.errorMessage : "";
-      // Provider backoff is not child execution time: freeze the deadline so a
-      // long retry never becomes a fake "execution timeout" and burns a round.
-      suspendDeadline();
+      retryPerfSpan = perf?.begin("provider.retry", {
+        reason: "provider-error",
+      });
+      if (
+        perf?.enabled &&
+        typeof event.delayMs === "number" &&
+        Number.isFinite(event.delayMs)
+      ) {
+        perf.record("provider.backoff", {
+          durationMs: Math.max(0, event.delayMs),
+        });
+      }
       publish({ retrying: true });
       ops([
         {
@@ -1358,10 +1577,17 @@ export function createOrchestratorChildController(
       return;
     }
     if (type === "auto_retry_end") {
+      const retrySpan = retryPerfSpan;
+      retryPerfSpan = undefined;
+      if (event.success === false) {
+        retrySpan?.end("failed", { reason: "provider-error" });
+      } else {
+        retrySpan?.end("ok");
+      }
       publish({ retrying: false });
       if (event.success !== false) {
-        // Resume the SAME attempt's remaining budget after a successful retry.
-        armDeadline(generation);
+        terminalProviderError = undefined;
+        // The retry event itself is activity; the watch already renewed above.
         return;
       }
       const detail =
@@ -1382,6 +1608,10 @@ export function createOrchestratorChildController(
   return {
     state() {
       return { ...state, todos: [...state.todos] };
+    },
+
+    nestedRunLease() {
+      return (child ?? prepared?.child)?.nestedRunLease;
     },
 
     collectStopEvidence(intent) {
@@ -1470,6 +1700,7 @@ export function createOrchestratorChildController(
     },
 
     async start(input, opts) {
+      const perfStartedAt = perf?.enabled ? now() : 0;
       // Build (and therefore size-check) the exact prompt BEFORE any controller
       // state changes, child adoption/creation, or prompt submission. Overflow
       // must leave the current child/report untouched and nothing consumed.
@@ -1510,7 +1741,6 @@ export function createOrchestratorChildController(
       expectedAbort = undefined;
       pauseState = "none";
       resolvePause();
-      remainingMs = timeoutMs;
       toolCalls = 0;
       summary = "";
       queuedNote = undefined;
@@ -1673,8 +1903,18 @@ export function createOrchestratorChildController(
         retrying: false,
       });
       refreshStats();
+      if (perf?.enabled) {
+        perf.record("child.initial", {
+          durationMs: Math.max(0, now() - perfStartedAt),
+          count: 1,
+          refs: {
+            ...(input.ref ? { rowRef: input.ref } : {}),
+            ...(input.attemptId ? { attemptId: input.attemptId } : {}),
+          },
+        });
+      }
       unsubscribe = child.subscribe((event) => onEvent(event, gen));
-      armDeadline(gen);
+      armStallWatch(gen);
       // Short admission: the parent must regain control immediately. The run's
       // completion arrives through `agent_settled`; a rejection is handled
       // exactly like `resume()` so a real failure is still reported once.
@@ -1708,7 +1948,7 @@ export function createOrchestratorChildController(
       if (!child && state.phase === "running") return false;
       const gen = generation;
       pauseState = "requested";
-      suspendDeadline();
+      clearTimer();
       // Freeze elapsed on pause: a warm child must not accumulate wall time.
       publish({
         phase: "paused",
@@ -1718,15 +1958,44 @@ export function createOrchestratorChildController(
       });
       const target = child;
       if (target) {
-        try {
-          await target.abort();
-        } catch {
-          /* ignore */
+        // Cooperative, bounded: subscribe BEFORE the request, never await the
+        // raw abort unbounded, and report typed evidence instead of assuming
+        // the stop landed. A timeout keeps `requested`; the existing
+        // `agent_settled` handler upgrades it, and resume stays refused.
+        const stop = requestChildStop(target, {
+          timeoutMs: PAUSE_SETTLE_TIMEOUT_MS,
+          pendingToolCalls: () => target.pendingToolCalls?.() ?? [],
+          isCurrent: () => gen === generation,
+        });
+        const evidence = await stop.evidence;
+        if (gen !== generation) return true;
+        if (evidence.status === "settled") {
+          pauseState = "settled";
+          publish({ pausePending: false });
+          resolvePause();
+        } else {
+          // Still `requested`: keep the warm session, report the blocking
+          // tools, and let the settle upgrade (or a later recheck) finish it.
+          publish({
+            pausePending: true,
+            ...(evidence.status === "pausing" && evidence.blocking.length > 0
+              ? { lastError: undefined }
+              : {}),
+          });
+          void stop.settledLater.then((settled) => {
+            if (!settled || gen !== generation) return;
+            if (pauseState === "requested") {
+              pauseState = "settled";
+              publish({ pausePending: false });
+              resolvePause();
+            }
+          });
         }
+        return true;
       }
       if (gen !== generation) return true;
-      // `agent_settled` may already have completed the pause; this is the
-      // fallback for a host that resolves abort without that event.
+      // A starting child with no handle yet: the pause is recorded and the
+      // `agent_start` re-abort in the event handler applies it.
       pauseState = "settled";
       publish({ pausePending: false });
       resolvePause();
@@ -1734,6 +2003,7 @@ export function createOrchestratorChildController(
     },
 
     async reenter(repair, opts?) {
+      const perfStartedAt = perf?.enabled ? now() : 0;
       const phaseAtStart = state.phase;
       if (
         !child ||
@@ -1788,6 +2058,7 @@ export function createOrchestratorChildController(
           attemptId: attemptForPrompt,
           ref,
           total,
+          warm: true,
           ...(repair?.trim() ? { repair } : {}),
           ...(lastInput?.cwd ? { cwd: lastInput.cwd } : {}),
           ...(lastInput?.workspace ? { workspace: lastInput.workspace } : {}),
@@ -1903,7 +2174,6 @@ export function createOrchestratorChildController(
       toolCalls = 0;
       summary = "";
       queuedNote = undefined;
-      remainingMs = timeoutMs;
       startedAt = now();
       unsubscribeEvents();
       publish({
@@ -1920,7 +2190,30 @@ export function createOrchestratorChildController(
         lastError: undefined,
       });
       unsubscribe = child.subscribe((event) => onEvent(event, gen));
-      armDeadline(gen);
+      armStallWatch(gen);
+      if (perf?.enabled) {
+        perf.record("child.repair", {
+          durationMs: Math.max(0, now() - perfStartedAt),
+          count: 1,
+          refs: {
+            ...(ref ? { rowRef: ref } : {}),
+            ...(attemptForPrompt ? { attemptId: attemptForPrompt } : {}),
+          },
+        });
+      }
+      // Revalidate the retained context under the same generation fence with
+      // the public proof port. Diagnostic only: the full kickoff above is still
+      // the message, so an unproved context changes no behaviour today.
+      const contextProof = child.contextProof?.();
+      if (perf?.enabled) {
+        perf.record("parent.action", {
+          count: 1,
+          metrics: { context_proof: contextProof?.proved === true ? 1 : 0 },
+          ...(contextProof?.proved === false
+            ? { reason: "unsupported" as const }
+            : {}),
+        });
+      }
       // Short admission: return as soon as the child accepts the prompt. The
       // round's completion still arrives through `agent_settled`, and a prompt
       // rejection is reported exactly once for THIS attempt. A synchronous
@@ -1972,12 +2265,21 @@ export function createOrchestratorChildController(
       });
       if (state.phase !== "paused" || !child) return false;
       const gen = generation;
+      const pausedForMs =
+        perf?.enabled && typeof state.pausedAt === "number"
+          ? Math.max(0, now() - state.pausedAt)
+          : 0;
       pauseState = "none";
       expectedAbort = undefined;
       settledOnce = false;
       summary = "";
       publish({ phase: "running", pausedAt: undefined, pausePending: false, retrying: false });
-      armDeadline(gen);
+      perf?.record("operator.wait", {
+        durationMs: pausedForMs,
+        count: 1,
+        reason: "paused",
+      });
+      armStallWatch(gen);
       // Resume is a SHORT admission: controls (including a new pause) must not
       // wait for the whole run to finish. Completion/failure still arrives via
       // the event stream and the attempt-scoped rejection handler below.

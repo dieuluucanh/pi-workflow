@@ -22,15 +22,25 @@
 
 import type { TodoItem } from "./utils.ts";
 import { ORCHESTRATOR_TOOL_NAMES } from "./orchestrator-tools.ts";
-import { PLAN_REVISION_TOOL_NAME } from "./plan-revision.ts";
+import {
+  PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME,
+  PLAN_REVISION_TOOL_NAME,
+} from "./plan-revision.ts";
+import { DIRECTOR_TOOL_NAMES } from "./director-tools.ts";
 
 /** `null` is Default (workflow off). Orchestrator is in the ordinary cycle. */
-export type WorkflowMode = "plan" | "build" | "orchestrator" | null;
+export type WorkflowMode = "plan" | "build" | "orchestrator" | "director" | null;
 
-export const WORKFLOW_MODES: readonly WorkflowMode[] = ["plan", "build", "orchestrator", null];
+export const WORKFLOW_MODES: readonly WorkflowMode[] = ["plan", "build", "orchestrator", "director", null];
 
 export function isWorkflowMode(value: unknown): value is WorkflowMode {
-  return value === "plan" || value === "build" || value === "orchestrator" || value === null;
+  return (
+    value === "plan" ||
+    value === "build" ||
+    value === "orchestrator" ||
+    value === "director" ||
+    value === null
+  );
 }
 
 // ── Tool policy ──────────────────────────────────────────────────────
@@ -57,6 +67,7 @@ export const PLAN_MODE_TOOLS = [
   "questionnaire",
   "workflow_todo",
   PLAN_REVISION_TOOL_NAME,
+  PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME,
 ] as const;
 
 /**
@@ -64,9 +75,60 @@ export const PLAN_MODE_TOOLS = [
  * edit/write/bash are available because delegation is a prompt convention, not
  * a permission cage — PLUS the parent orchestration tools.
  */
+const PLANNER_ONLY_TOOLS: ReadonlySet<string> = new Set([
+  PLAN_REVISION_TOOL_NAME,
+  PLAN_ACCEPTANCE_MANIFEST_TOOL_NAME,
+]);
+
 export const ORCHESTRATOR_MODE_TOOLS = [
-  ...PLAN_MODE_TOOLS.filter((name) => name !== PLAN_REVISION_TOOL_NAME),
+  ...PLAN_MODE_TOOLS.filter((name) => !PLANNER_ONLY_TOOLS.has(name)),
   ...ORCHESTRATOR_TOOL_NAMES,
+] as const;
+
+/**
+ * Bound Director execution keeps only bounded inspection, questions and the
+ * host-managed Director controls. Model shell, file writes, Explorer and
+ * unmanaged third-party tools are deliberately absent; the execution gate
+ * also denies them when a host reactivates a deferred tool.
+ */
+/** The one Director tool that is safe during authoring (a proposal only). */
+export const DIRECTOR_ROSTER_TOOL_NAME = "director_propose_roster" as const;
+
+export const DIRECTOR_INSPECTION_MODE_TOOLS = [
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "questionnaire",
+] as const;
+
+export const DIRECTOR_MODE_TOOLS = [
+  ...DIRECTOR_INSPECTION_MODE_TOOLS,
+  ...DIRECTOR_TOOL_NAMES,
+] as const;
+
+const DIRECTOR_EXECUTION_TOOL_SET: ReadonlySet<string> = new Set(
+  DIRECTOR_MODE_TOOLS,
+);
+
+/** Fail closed for any tool outside the bound Director coordination surface. */
+export function directorExecutionToolRefusal(
+  toolName: string,
+): { reason: string } | undefined {
+  if (DIRECTOR_EXECUTION_TOOL_SET.has(toolName)) return undefined;
+  return {
+    reason:
+      `Director execution containment: \`${toolName}\` is not available during a bound run. ` +
+      "Use the registered Director controls or bounded read-only inspection; " +
+      "shell, file mutation, Explorer and unclassified third-party tools are denied. " +
+      "Use native re-review or ask the operator to change profile/model.",
+  };
+}
+
+/** Director authoring: Plan's tool surface plus exactly the roster proposal. */
+export const DIRECTOR_AUTHORING_MODE_TOOLS = [
+  ...PLAN_MODE_TOOLS,
+  DIRECTOR_ROSTER_TOOL_NAME,
 ] as const;
 
 /**
@@ -75,7 +137,7 @@ export const ORCHESTRATOR_MODE_TOOLS = [
  * exists inside the Plan↔Review loop.
  */
 export const NORMAL_MODE_TOOLS: readonly string[] = PLAN_MODE_TOOLS.filter(
-  (name) => name !== PLAN_REVISION_TOOL_NAME,
+  (name) => !PLANNER_ONLY_TOOLS.has(name),
 );
 
 /** Tools Plan removes from an inherited set before re-adding its own. */
@@ -85,7 +147,20 @@ const MANAGED_TOOLS: ReadonlySet<string> = new Set([
   ...PLAN_MODE_TOOLS,
   ...NORMAL_MODE_TOOLS,
   ...ORCHESTRATOR_TOOL_NAMES,
+  ...DIRECTOR_TOOL_NAMES,
+  DIRECTOR_ROSTER_TOOL_NAME,
 ]);
+
+/** Coordinator / roster tools that must never leak into ordinary Plan. */
+const COORDINATOR_TOOLS: ReadonlySet<string> = new Set([
+  ...ORCHESTRATOR_TOOL_NAMES,
+  ...DIRECTOR_TOOL_NAMES,
+  DIRECTOR_ROSTER_TOOL_NAME,
+]);
+
+export function isCoordinatorTool(name: string): boolean {
+  return COORDINATOR_TOOLS.has(name);
+}
 
 function unique(names: readonly string[]): string[] {
   return [...new Set(names)];
@@ -97,9 +172,22 @@ function unique(names: readonly string[]): string[] {
  * remove a capability the user enabled.
  */
 export function planModeTools(active: readonly string[]): string[] {
+  // Strip inherited coordinator tools (Director/Orchestrator/roster): entering
+  // Plan from Director or Orchestrator must not keep advertising them. Base
+  // tools keep their inherited order; PLAN_MODE_TOOLS is appended as before.
   return unique([
-    ...active.filter((name) => !PLAN_DISABLED_TOOLS.has(name)),
+    ...active.filter(
+      (name) => !PLAN_DISABLED_TOOLS.has(name) && !isCoordinatorTool(name),
+    ),
     ...PLAN_MODE_TOOLS,
+  ]);
+}
+
+/** Active tools for Director AUTHORING: Plan surface + roster proposal only. */
+export function directorAuthoringModeTools(active: readonly string[]): string[] {
+  return unique([
+    ...planModeTools(active).filter((name) => name !== DIRECTOR_ROSTER_TOOL_NAME),
+    ...DIRECTOR_AUTHORING_MODE_TOOLS,
   ]);
 }
 
@@ -109,6 +197,15 @@ export function orchestratorModeTools(active: readonly string[]): string[] {
     ...ORCHESTRATOR_MODE_TOOLS,
     ...active.filter((name) => !MANAGED_TOOLS.has(name)),
   ]);
+}
+
+/**
+ * Active tools for Director EXECUTION. Unmanaged capabilities are not
+ * inherited: an unclassified third-party tool could mutate the very records
+ * that govern recovery. The active list and execution gate share one set.
+ */
+export function directorModeTools(_active: readonly string[]): string[] {
+  return unique(DIRECTOR_MODE_TOOLS);
 }
 
 /**
@@ -144,6 +241,26 @@ export const MODE_CYCLE_ORDER: readonly WorkflowMode[] = [
   "build",
 ];
 
+/**
+ * Terminal ring: Default → Director → Plan → Orchestrator → Build → Default.
+ *
+ * Director leads because a Terminal user drafts a roadmap first; Desktop keeps
+ * `MODE_CYCLE_ORDER`/`MODE_PRESENTATION` unchanged. The host decision lives in
+ * `index.ts` (`sessionModeCycleOrder`), the only allowlisted env reader.
+ */
+export const TERMINAL_MODE_CYCLE_ORDER: readonly WorkflowMode[] = [
+  null,
+  "director",
+  "plan",
+  "orchestrator",
+  "build",
+];
+
+/** Pure ring selector: Terminal hosts get Director, every other host keeps it. */
+export function modeCycleOrderFor(isTerminalHost: boolean): readonly WorkflowMode[] {
+  return isTerminalHost ? TERMINAL_MODE_CYCLE_ORDER : MODE_CYCLE_ORDER;
+}
+
 
 /** Tab / Ctrl+Alt+P order: Default → Plan → Orchestrator → Build → Default. */
 export function cycleMode(
@@ -162,13 +279,71 @@ export function cycleMode(
   return ring[next] ?? null;
 }
 
-export type ModeRole = "planner" | "builder" | "orchestrator" | null;
+export type ModeRole = "planner" | "builder" | "orchestrator" | "director" | null;
+
+/**
+ * The policy-facing projection of the visible mode.
+ *
+ * Director has two phases:
+ *
+ *   - AUTHORING (no validated bound `DirectorRun`): the Director is drafting and
+ *     reviewing a roadmap. It must carry Plan's tool/shell/write authority, so
+ *     every policy consumer receives `"plan"`.
+ *   - EXECUTION (any validated bound run, including `complete`/`interrupted`):
+ *     the mode keeps its real identity and the Director's contained envelope.
+ *
+ * The ACTUAL mode stays authoritative for persistence, the badge, the model
+ * binding (`roleForMode`) and commands. Only authority decisions project.
+ */
+export function policyModeForMode(
+  mode: WorkflowMode,
+  hasBoundDirectorRun: boolean,
+): WorkflowMode {
+  if (mode === "director" && !hasBoundDirectorRun) return "plan";
+  return mode;
+}
+
+/** True when the visible Director mode has no validated bound run yet. */
+export function isDirectorAuthoring(
+  mode: WorkflowMode,
+  hasBoundDirectorRun: boolean,
+): boolean {
+  return mode === "director" && !hasBoundDirectorRun;
+}
+
+/**
+ * The persisted `directorIntent` is DERIVED, never authoritative: true only
+ * for an unbound Director authoring session. A bound run (including a run
+ * being committed) or any other visible mode derives false, so a stale flag
+ * from an earlier Director visit cannot turn Plan into a roadmap.
+ */
+export function deriveDirectorIntent(
+  mode: WorkflowMode,
+  hasBoundDirectorRun: boolean,
+): boolean {
+  return isDirectorAuthoring(mode, hasBoundDirectorRun);
+}
+
+/**
+ * True for the ambiguous legacy encoding: explicit Plan + a stale intent.
+ * Older builds (and the Director→Plan intent leak) persisted a Director draft
+ * as `plan` + `directorIntent: true`. Modern Director drafts are explicit
+ * `director` mode, so this pair is only ever legacy/stale evidence.
+ */
+export function isAmbiguousDirectorDraft(
+  mode: WorkflowMode,
+  directorIntent: boolean | undefined,
+  hasBoundDirectorRun: boolean,
+): boolean {
+  return mode === "plan" && directorIntent === true && !hasBoundDirectorRun;
+}
 
 /** The semantic role a mode activates (the model binding lives in roles.ts). */
 export function roleForMode(mode: WorkflowMode): ModeRole {
   if (mode === "plan") return "planner";
   if (mode === "build") return "builder";
   if (mode === "orchestrator") return "orchestrator";
+  if (mode === "director") return "director";
   return null;
 }
 
@@ -196,13 +371,14 @@ export function modeLabel(mode: WorkflowMode): string {
   if (mode === "plan") return "plan";
   if (mode === "build") return "build";
   if (mode === "orchestrator") return "orchestrator";
+  if (mode === "director") return "director";
   return "default";
 }
 
 // ── Canonical presentation ───────────────────────────────────────────
 
 /** Stable key for the command that enters a mode. `null` is Default. */
-export type ModePresentationKey = "default" | "plan" | "orchestrator" | "build";
+export type ModePresentationKey = "default" | "plan" | "orchestrator" | "build" | "director";
 
 export type ModePresentationTone = "neutral" | "accent" | "info" | "warning";
 
@@ -277,7 +453,19 @@ export const MODE_PRESENTATION: readonly ModePresentation[] = [
 ];
 
 /** The one presentation row for a mode; unknown modes fall back to Default. */
+export const DIRECTOR_MODE_PRESENTATION: ModePresentation = {
+  mode: "director",
+  key: "director",
+  composerLabel: "🎬 director",
+  menuLabel: "Director",
+  tone: "info",
+  order: 4,
+  commands: ["director"],
+  description: "Switch to Director mode (roadmap, planner, orchestrator)",
+};
+
 export function modePresentation(mode: WorkflowMode): ModePresentation {
+  if (mode === "director") return DIRECTOR_MODE_PRESENTATION;
   return (
     MODE_PRESENTATION.find((entry) => entry.mode === mode) ??
     MODE_PRESENTATION[0]!
@@ -306,6 +494,10 @@ export interface WorkflowStateFields {
    * here or it silently resets to `auto` on every reload.
    */
   orchestratorView?: OrchestratorView;
+  /** Director authoring intent: `/director` entered Plan mode for a roadmap. */
+  directorIntent?: boolean;
+  /** The durable Director run record (validated by `restoreDirectorRun`). */
+  directorRun?: unknown;
 }
 
 export interface DecodedWorkflowEntry {
@@ -315,6 +507,17 @@ export interface DecodedWorkflowEntry {
   toolsBeforePlanMode?: string[];
   planFile?: string;
   orchestratorView?: OrchestratorView;
+  /**
+   * Present when the entry carried a boolean — `false` included. Absent keeps
+   * the value restored from an earlier entry (a legacy entry cannot clear it).
+   */
+  directorIntent?: boolean;
+  directorRun?: unknown;
+  /**
+   * The entry carried an explicit `null` for `directorRun`: a durable CLEAR
+   * marker that must reset a run restored from an earlier entry.
+   */
+  directorRunCleared?: true;
 }
 
 /**
@@ -350,7 +553,9 @@ export function decodeWorkflowEntry(
           ? "build"
           : record.mode === "orchestrator"
             ? "orchestrator"
-            : null;
+            : record.mode === "director"
+              ? "director"
+              : null;
   } else if (typeof record.enabled === "boolean" || typeof record.executing === "boolean") {
     legacy = true;
     if (record.enabled === true) mode = "plan";
@@ -374,6 +579,24 @@ export function decodeWorkflowEntry(
     record.orchestratorView === "auto"
       ? record.orchestratorView
       : undefined;
+  // Tri-state: a PRESENT boolean is authoritative (`false` clears an earlier
+  // intent); absent leaves an earlier entry's value alone.
+  const directorIntent =
+    typeof record.directorIntent === "boolean"
+      ? record.directorIntent
+      : undefined;
+  // `persistState` always writes `directorRun: run ?? null`, so an explicit
+  // `null` is the durable clear marker for "no bound run".
+  const directorRunCleared =
+    "directorRun" in record && record.directorRun === null
+      ? (true as const)
+      : undefined;
+  const directorRun =
+    record.directorRun !== null &&
+    typeof record.directorRun === "object" &&
+    !Array.isArray(record.directorRun)
+      ? record.directorRun
+      : undefined;
 
   return {
     mode,
@@ -381,6 +604,9 @@ export function decodeWorkflowEntry(
     ...(toolsBeforePlanMode === undefined ? {} : { toolsBeforePlanMode }),
     ...(planFile === undefined ? {} : { planFile }),
     ...(orchestratorView === undefined ? {} : { orchestratorView }),
+    ...(directorIntent === undefined ? {} : { directorIntent }),
+    ...(directorRun === undefined ? {} : { directorRun }),
+    ...(directorRunCleared === undefined ? {} : { directorRunCleared }),
   };
 }
 

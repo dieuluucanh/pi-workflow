@@ -41,6 +41,13 @@ export interface ContinuityTimer {
   cancel(): void;
 }
 
+/**
+ * Why a decision is parked. `turn-active` means the owner is busy with its
+ * own turn and will re-arm the decision; `owner-paused` means an operator or
+ * owner pause suspended it, so it is not forward motion.
+ */
+export type OrchestratorParkReason = "turn-active" | "owner-paused";
+
 export interface OrchestratorContinuityOptions {
   /** Send one custom message. It is void; delivery is not an ACK. */
   send: (text: string) => void;
@@ -60,8 +67,23 @@ export interface OrchestratorContinuity {
   observeProgress(fingerprint: string): void;
   /** Cancel without progress (user stop, mode exit, run replacement, reload). */
   cancel(): void;
-  /** Current key/fingerprint, for tests and status. */
+  /**
+   * Current ACTIVE key/fingerprint, for tests and status. A parked/suspended
+   * decision is deliberately reported as undefined so the parent's pendingWake
+   * projection does not deadlock the resume that will re-arm it.
+   */
   pending(): { key: ContinuityKey; fingerprint: string; attempts: number } | undefined;
+  /** Suspend a pending decision without losing its key/fingerprint/nudge. */
+  park(reason?: OrchestratorParkReason): void;
+  /** The retained parked decision, for validation and re-arm diagnostics. */
+  parked(): { key: ContinuityKey; fingerprint: string; attempts: number } | undefined;
+  /** Why the retained decision is parked, when it is. */
+  parkedReason(): OrchestratorParkReason | undefined;
+  /**
+   * Restore a parked decision to active and re-arm its timer once, without
+   * re-sending the initial wake. Returns false when nothing was parked.
+   */
+  resumeParked(): boolean;
 }
 
 const DEFAULT_DELAY_MS = 30_000;
@@ -100,6 +122,8 @@ export function createOrchestratorContinuity(
         timer?: ContinuityTimer;
       }
     | undefined;
+  let parked = false;
+  let parkedReason: OrchestratorParkReason | undefined;
 
   const cancelTimer = (): void => {
     pending?.timer?.cancel();
@@ -107,29 +131,50 @@ export function createOrchestratorContinuity(
   };
 
   const arm = (): void => {
-    if (!pending) return;
+    if (!pending || parked) return;
     cancelTimer();
-    pending.timer = schedule(() => {
-      if (!pending || pending.timer === undefined) return;
-      pending.timer = undefined;
-      // A stale decision is never re-sent. A busy parent is not a lost wake:
-      // re-arm for the same decision without consuming a delivery attempt, so
-      // the nudge lands at the next supported idle boundary.
-      if (!options.isIdle()) {
+    // The callback must own the CURRENT timer: a scheduler whose cancelled
+    // timer still fires (a fake clock, a race, or a host rearm) must never
+    // deliver a superseded decision.
+    let owner: ContinuityTimer | undefined;
+    try {
+      owner = schedule(() => {
+        if (!pending || owner === undefined || pending.timer !== owner) return;
+        pending.timer = undefined;
+        // A stale decision is never re-sent. A busy parent is not a lost wake:
+        // re-arm for the same decision without consuming a delivery attempt, so
+        // the nudge lands at the next supported idle boundary.
+        if (!options.isIdle()) {
+          arm();
+          return;
+        }
+        if (pending.attempts >= maxRetries) {
+          const key = pending.key;
+          const attempts = pending.attempts;
+          pending = undefined;
+          options.onExhausted?.(key, attempts);
+          return;
+        }
+        pending.attempts += 1;
+        // A throwing transport is one failed delivery, not a lost decision:
+        // the retry budget still bounds it and exhaustion stays actionable.
+        try {
+          options.send(pending.nudge);
+        } catch {
+          /* counted as a failed delivery */
+        }
         arm();
-        return;
-      }
-      if (pending.attempts >= maxRetries) {
-        const key = pending.key;
-        const attempts = pending.attempts;
-        pending = undefined;
-        options.onExhausted?.(key, attempts);
-        return;
-      }
-      pending.attempts += 1;
-      options.send(pending.nudge);
-      arm();
-    }, delayMs);
+      }, delayMs);
+    } catch {
+      // The scheduler itself failed: surface the SAME actionable exhaustion
+      // instead of leaving a pending decision with no timer.
+      const key = pending.key;
+      const attempts = pending.attempts;
+      pending = undefined;
+      options.onExhausted?.(key, attempts);
+      return;
+    }
+    pending.timer = owner;
   };
 
   return {
@@ -142,6 +187,8 @@ export function createOrchestratorContinuity(
         return;
       }
       cancelTimer();
+      parked = false;
+      parkedReason = undefined;
       pending = {
         key: input.key,
         fingerprint: input.fingerprint,
@@ -150,7 +197,11 @@ export function createOrchestratorContinuity(
       };
       // Record the pending decision BEFORE sending so a send failure still
       // leaves a recoverable state; deliver the real report, not the nudge.
-      input.send();
+      try {
+        input.send();
+      } catch {
+        /* the pending decision and its bounded nudges remain */
+      }
       arm();
     },
 
@@ -159,21 +210,54 @@ export function createOrchestratorContinuity(
       if (pending.fingerprint === fingerprint) return;
       cancelTimer();
       pending = undefined;
+      parked = false;
+      parkedReason = undefined;
     },
 
     cancel() {
       cancelTimer();
       pending = undefined;
+      parked = false;
+      parkedReason = undefined;
     },
 
     pending() {
-      return pending
+      return pending && !parked
         ? {
             key: pending.key,
             fingerprint: pending.fingerprint,
             attempts: pending.attempts,
           }
         : undefined;
+    },
+
+    park(reason: OrchestratorParkReason = "owner-paused") {
+      if (!pending || parked) return;
+      cancelTimer();
+      parked = true;
+      parkedReason = reason;
+    },
+
+    parked() {
+      return pending && parked
+        ? {
+            key: pending.key,
+            fingerprint: pending.fingerprint,
+            attempts: pending.attempts,
+          }
+        : undefined;
+    },
+
+    parkedReason() {
+      return parked ? parkedReason : undefined;
+    },
+
+    resumeParked() {
+      if (!pending || !parked) return false;
+      parked = false;
+      parkedReason = undefined;
+      arm();
+      return true;
     },
   };
 }

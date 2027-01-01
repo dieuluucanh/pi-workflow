@@ -1,0 +1,27 @@
+{
+  "name": "@dieulc/ai-z8",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Private Pi extension: automatic ai-z8 model discovery from the local server.",
+  "license": "MIT",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test index.test.ts"
+  },
+  "dependencies": {},
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "0.84.4",
+    "@types/node": "^20.19.43",
+    "typescript": "5.5.4"
+  }
+}

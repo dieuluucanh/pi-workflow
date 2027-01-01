@@ -55,19 +55,23 @@ import type {
 } from "./review.ts";
 import { sanitizeFindings } from "./review.ts";
 import {
-    classifyShellFailureText,
+    classifyShellOutcome,
     detectEmptyInterpreterProbe,
     emptyProbeReason,
     normalizeShellTimeout,
+    shellCommandDigest,
     shellFailureGuidance,
+    shellOperationKey,
     type ShellGuardRecovery,
     type ShellLimits,
 } from "./shell-guard.ts";
+import { sharedShellExecSupervisor } from "./shell-exec-supervisor.ts";
 
 /** Result shape shared by every review tool. */
 export interface ReviewToolTextResult {
     content: Array<{ type: "text"; text: string }>;
     details?: Record<string, unknown>;
+    structuredContent?: unknown;
     isError?: boolean;
 }
 
@@ -89,13 +93,35 @@ export interface ReviewBashDeps {
         | {
               limits: ShellLimits;
               state: ShellGuardRecovery;
+              workspaceId?: string;
               onTrip?: (reason: string) => void;
           }
         | undefined;
+    /**
+     * Supervisor-bound execution handoff (recovery plan step 6). When
+     * present, each execute builds an inner shell definition whose
+     * operations are bound to THIS invocation via an execution-local
+     * closure (never a shared “last call” slot). Building is best-effort:
+     * undefined falls back to the unsupervised cached definition — the
+     * conservative path.
+     */
+    supervisedInner?: (
+        toolCallId: string,
+        command: string,
+    ) => { execute: (...args: unknown[]) => Promise<unknown> } | undefined;
 }
 
-/** Injectable shell-tool builder so this module is testable without the SDK. */
-export type BashToolDefinitionBuilder = (cwd: string) => {
+/**
+ * Injectable shell-tool builder so this module is testable without the SDK.
+ * The optional second argument mirrors the SDK's `BashToolOptions` (for
+ * example `{ operations }` from the execution supervisor). A builder that
+ * ignores it must keep producing a fully working definition: supervision is
+ * strictly additive and its absence is the conservative fallback.
+ */
+export type BashToolDefinitionBuilder = (
+    cwd: string,
+    options?: { operations?: unknown },
+) => {
     parameters: TSchema;
     execute: (...args: unknown[]) => Promise<unknown>;
 };
@@ -118,23 +144,55 @@ function reviewResultText(result: ReviewToolTextResult): string {
 
 /**
  * Observe one reviewer shell result. Only a native deadline consumes the
- * budget; a user abort, permission refusal or ordinary test failure does not.
+ * operation-local budget; a user abort, permission refusal, nonzero exit or
+ * ordinary test failure does not. Operation exhaustion never disables
+ * independent read-only inspection.
  */
 function guardReviewShellResult(
     result: ReviewToolTextResult,
     command: string,
     shellGuard: ReviewShellGuard | undefined,
+    timeoutSeconds?: number,
 ): ReviewToolTextResult {
     if (!shellGuard) return result;
-    const kind = classifyShellFailureText(reviewResultText(result));
-    if (!kind) return result;
-    const decision = shellGuard.state.recordFailure({ kind, command });
-    if (decision.action === "stop") shellGuard.onTrip?.(decision.reason);
+    const structured = result.structuredContent as
+        | { exit_code?: unknown }
+        | undefined;
+    const exitCode =
+        typeof structured?.exit_code === "number" &&
+        Number.isFinite(structured.exit_code)
+            ? structured.exit_code
+            : undefined;
+    const text = reviewResultText(result);
+    const classification = classifyShellOutcome({
+        ...(exitCode !== undefined ? { exitCode } : {}),
+        isError: result.isError === true,
+        text,
+        launched: true,
+        nativeDeadline: true,
+    });
+    if (classification.outcome !== "timeout") return result;
+    const decision = shellGuard.state.recordFailure({
+        kind: "timeout",
+        command,
+        tool: "review_bash",
+        operationKey: shellOperationKey("review_bash", command),
+        inputDigest: shellCommandDigest(command),
+        timeoutSeconds,
+        effectiveMax: shellGuard.limits.maxTimeoutSeconds,
+        ...(shellGuard.workspaceId
+            ? { workspaceId: shellGuard.workspaceId }
+            : {}),
+        cleanup: classification.cleanup,
+    });
+    if (decision.action === "stop" && shellGuard.state.isStopped()) {
+        shellGuard.onTrip?.(decision.reason);
+    }
     return {
         ...result,
         content: [
             ...(result.content ?? []),
-            { type: "text", text: shellFailureGuidance(kind, decision) },
+            { type: "text", text: shellFailureGuidance("timeout", decision) },
         ],
         isError: true,
     };
@@ -269,25 +327,50 @@ export function createReviewBashTool(
             }
 
             const shellGuard = deps.shellGuard?.();
-            if (shellGuard?.state.isStopped()) {
-                return {
-                    content: [
-                        {
-                            type: "text",
-                            text: "review_bash: shell is quarantined for this execution. Do not spawn another shell; continue with read-only inspection or end the review with the evidence you have.",
-                        },
-                    ],
-                    isError: true,
-                };
-            }
+            let reviewerTimeoutSeconds: number | undefined;
             if (shellGuard) {
+                const operationKey = shellOperationKey("review_bash", command);
+                const inputDigest = shellCommandDigest(command);
+                if (shellGuard.state.isOperationExhausted(operationKey, inputDigest)) {
+                    return {
+                        content: [
+                            {
+                                type: "text",
+                                text: "review_bash: recovery for this unchanged shell operation is exhausted; independent read-only inspection remains available. Change the approach or input, or report the blocker.",
+                            },
+                        ],
+                        isError: true,
+                    };
+                }
+                const restriction = shellGuard.state.restrictionFor({
+                    workspaceId: shellGuard.workspaceId,
+                    operationKey,
+                    mutating: false,
+                });
+                if (restriction) {
+                    return {
+                        content: [
+                            {
+                                type: "text",
+                                text: `review_bash: shell restricted (${restriction.provenance}) — ${restriction.reason}. Independent read-only inspection or reporting the blocker remains available.`,
+                            },
+                        ],
+                        isError: true,
+                    };
+                }
                 const probe = detectEmptyInterpreterProbe(command);
                 if (probe.kind === "empty-probe") {
                     const decision = shellGuard.state.recordFailure({
                         kind: "empty-probe",
                         command,
+                        tool: "review_bash",
+                        operationKey,
+                        inputDigest,
+                        ...(shellGuard.workspaceId
+                            ? { workspaceId: shellGuard.workspaceId }
+                            : {}),
                     });
-                    if (decision.action === "stop") {
+                    if (decision.action === "stop" && decision.scope !== "invocation") {
                         shellGuard.onTrip?.(decision.reason);
                     }
                     deps.log(
@@ -315,8 +398,14 @@ export function createReviewBashTool(
                     const decision = shellGuard.state.recordFailure({
                         kind: "invalid-timeout",
                         command,
+                        tool: "review_bash",
+                        operationKey,
+                        inputDigest,
+                        ...(shellGuard.workspaceId
+                            ? { workspaceId: shellGuard.workspaceId }
+                            : {}),
                     });
-                    if (decision.action === "stop") {
+                    if (decision.action === "stop" && decision.scope !== "invocation") {
                         shellGuard.onTrip?.(decision.reason);
                     }
                     return {
@@ -334,19 +423,32 @@ export function createReviewBashTool(
                 // The reviewer's optional timeout gets the same finite bound
                 // as the main session's; Pi arms process-tree cancellation on
                 // the value it receives.
+                reviewerTimeoutSeconds = normalized.timeoutSeconds;
                 (rawParams as { timeout?: number }).timeout =
                     normalized.timeoutSeconds;
             }
 
             try {
-                const result = (await inner.execute(
+                // Supervisor-bound path first: a per-invocation definition
+                // whose operations record launch state and real settlement
+                // for exactly this tool call. Any construction failure
+                // falls back to the unsupervised cached definition.
+                const execFn =
+                    deps.supervisedInner?.(String(toolCallId), command)
+                        ?.execute ?? inner.execute;
+                const result = (await execFn(
                     toolCallId,
                     rawParams,
                     signal,
                     onUpdate,
                     ctx,
                 )) as ReviewToolTextResult;
-                const guarded = guardReviewShellResult(result, command, shellGuard);
+                const guarded = guardReviewShellResult(
+                    result,
+                    command,
+                    shellGuard,
+                    reviewerTimeoutSeconds,
+                );
                 return redactReviewResult(
                     guarded,
                     "bash",
@@ -373,6 +475,7 @@ export function createReviewBashTool(
                     failure,
                     command,
                     shellGuard,
+                    reviewerTimeoutSeconds,
                 );
                 return redactReviewResult(
                     guarded,
@@ -398,6 +501,23 @@ export function resolveBashToolDefinitionBuilder(
     )?.createBashToolDefinition;
     if (typeof candidate !== "function") return undefined;
     return candidate as BashToolDefinitionBuilder;
+}
+
+/**
+ * The SDK's supported local shell operations, when this SDK build exposes
+ * them. Used ONLY to wrap execution in the invocation-bound supervisor
+ * (recovery plan step 6); behavior is otherwise the SDK's own. Remote or
+ * custom backends never pass through here, so they stay unsupervised and
+ * conservative.
+ */
+export function resolveLocalShellOperations(
+    sdk: PiCodingAgentSdk | undefined,
+): (() => { exec: (command: string, cwd: string, options: unknown) => Promise<{ exitCode: number | null }> }) | undefined {
+    const candidate = (
+        sdk as { createLocalBashOperations?: unknown } | undefined
+    )?.createLocalBashOperations;
+    if (typeof candidate !== "function") return undefined;
+    return () => (candidate as (options?: unknown) => never)();
 }
 
 // ── Step 8: review_explore ───────────────────────────────────────────
@@ -1693,7 +1813,34 @@ export function createReviewTools(
 
     const bashBuilder = resolveBashToolDefinitionBuilder(sdk);
     if (bashBuilder) {
-        tools.push(createReviewBashTool(bashBuilder, deps));
+        // Step 6 supervision applies ONLY to the local SDK operations this
+        // SDK itself supports. Remote/custom/unknown backends are never
+        // wrapped; they stay conservative and unattested.
+        const localOps = resolveLocalShellOperations(sdk);
+        const supervisor = sharedShellExecSupervisor();
+        const supervisedInner = localOps
+            ? (toolCallId: string, command: string) => {
+                  try {
+                      const handoff = supervisor.begin({
+                          toolCallId,
+                          workspaceId: deps.cwd,
+                          command,
+                      });
+                      const definition = bashBuilder(deps.cwd, {
+                          operations: handoff.operations(localOps()),
+                      });
+                      return { execute: definition.execute };
+                  } catch {
+                      return undefined;
+                  }
+              }
+            : undefined;
+        tools.push(
+            createReviewBashTool(bashBuilder, {
+                ...deps,
+                supervisedInner,
+            }),
+        );
     } else {
         unavailable.push("review_bash (createBashToolDefinition unavailable)");
     }

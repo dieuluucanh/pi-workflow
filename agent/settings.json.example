@@ -35,6 +35,10 @@
       "fallbackOnError": "skip",
       "exploreBudget": 3,
       "timeoutMs": 600000
+    },
+    "handoff": {
+      "mode": "auto",
+      "timeoutMs": 15000
     }
   }
 }

@@ -23,7 +23,9 @@ import {
   sanitizeStatLine,
 } from "./child-stats.ts";
 import { orchestratorChildOwned } from "./orchestrator-child-controller.ts";
+import { orchestratorBlockedLabel } from "./orchestrator-activity.ts";
 import type { OrchestratorChildPhase } from "./orchestrator-child-controller.ts";
+import { DIRECTOR_MODE_PRESENTATION } from "./workflow-mode.ts";
 
 export const WORKFLOW_STATUS_KEYS = {
   mode: "workflow",
@@ -32,10 +34,11 @@ export const WORKFLOW_STATUS_KEYS = {
   review: "workflow-review",
   todos: "workflow-todos",
   orchestrator: "workflow-orchestrator",
+  director: "workflow-director",
 } as const;
 
 export interface WorkflowStatusInput {
-  mode: "build" | "plan" | "orchestrator" | null;
+  mode: "build" | "plan" | "orchestrator" | "director" | null;
   /**
    * The exclusive Review turn. `running|paused|handoff` replaces the author
    * mode in the segment; `transition` is internal and renders as running.
@@ -61,7 +64,7 @@ export interface WorkflowStatusInput {
    * The saved handoff execution RECOMMENDATION. Visible so the user knows what
    * the next chooser will suggest; it never executes anything by itself.
    */
-  handoffDestination?: "orchestrator" | "build";
+  handoffDestination?: "orchestrator" | "build" | "director";
   /**
    * Which handoff stage is active: a plan review awaiting a decision, an
    * approved plan awaiting its execution choice, or a route being applied.
@@ -102,6 +105,26 @@ export interface WorkflowStatusInput {
       todoTotal?: number;
     };
     view?: "auto" | "parent" | "child";
+    /** Local provider outage facts shared with the composer/root view. */
+    providerOutage?: {
+      line: string;
+      local: string;
+    };
+  };
+  /** Director run state, when one is bound to this session. */
+  director?: {
+    phase: string;
+    currentRef?: string;
+    total: number;
+    accepted: number;
+    skipped: number;
+    failed: number;
+    /** Derived at read time: a durable failed row with no live child. */
+    blocked?: boolean;
+    /** True while an owned descendant (Build/Orchestrator) is still active. */
+    activeDescendants?: boolean;
+    /** The exact operator verb, e.g. `/director retry`. */
+    nextAction?: string;
   };
 }
 
@@ -111,6 +134,8 @@ export interface WorkflowStatusSegments {
   policy: string;
   /** Empty unless an orchestrator run/decision is worth surfacing. */
   orchestrator: string;
+  /** Present only while a Director run is bound. */
+  director?: string;
 }
 
 /**
@@ -130,8 +155,18 @@ export function buildOrchestrationSegment(
   orchestration: WorkflowStatusInput["orchestration"],
 ): string {
   if (!orchestration) return "";
+  if (orchestration.providerOutage) {
+    return [orchestration.providerOutage.line, orchestration.providerOutage.local]
+      .map((part) => sanitizeStatLine(part).slice(0, 180))
+      .filter(Boolean)
+      .join(" · ");
+  }
   const blocked = orchestration.blockedReason
-    ? `blocked: ${sanitizeStatLine(orchestration.blockedReason).slice(0, 120)}`
+    ? `${orchestratorBlockedLabel(orchestration.blockedReason)}: ${sanitizeStatLine(
+        orchestration.blockedReason,
+      )
+        .replace(/^Aborted:\s*/i, "")
+        .slice(0, 120)}`
     : "";
   const runLine =
     `run ${orchestration.phase}` +
@@ -165,6 +200,34 @@ export function buildOrchestrationSegment(
 }
 
 /** Split an older `provider/id` label into a structured ref. */
+
+/** The Director footer segment: phase, current milestone, settle counts. */
+export function buildDirectorSegment(
+  director: WorkflowStatusInput["director"],
+): string {
+  if (!director) return "";
+  // A blocked run must not keep saying `running`: the durable row is failed
+  // and no child is live. The verb is part of the segment so the footer names
+  // the recovery action instead of only the symptom.
+  // A durable pause must never read as "nothing is happening" while the
+  // nested tree is executing. The root keeps the pause fact but names the
+  // live child instead of claiming a stopped run.
+  const phase = director.blocked
+    ? "interrupted"
+    : director.activeDescendants === true && director.phase === "paused"
+      ? "working"
+      : director.phase;
+  const parts = [`🎬 ${phase}`];
+  if (director.activeDescendants === true && director.phase === "paused") {
+    parts.push("child running");
+  }
+  if (director.currentRef) parts.push(`milestone ${director.currentRef}`);
+  parts.push(`${director.accepted}/${director.total} accepted`);
+  if (director.skipped > 0) parts.push(`${director.skipped} skipped`);
+  if (director.failed > 0) parts.push(`${director.failed} failed`);
+  if (director.blocked && director.nextAction) parts.push(director.nextAction);
+  return parts.join(" · ");
+}
 
 export function buildWorkflowStatusSegments(
   input: WorkflowStatusInput,
@@ -204,6 +267,9 @@ export function buildWorkflowStatusSegments(
         total > 0
           ? `🧭 orchestrator ${done}/${total}${stale}`
           : `🧭 orchestrator${stale}`;
+    } else if (input.mode === "director") {
+      const label = DIRECTOR_MODE_PRESENTATION.composerLabel;
+      base = total > 0 ? `${label} ${done}/${total}${stale}` : `${label}${stale}`;
     } else if (total > 0) {
       // The default mode must stay parseable by the Desktop badge decoder.
       base = `◦ ${done}/${total}${stale}`;
@@ -222,12 +288,14 @@ export function buildWorkflowStatusSegments(
   }
 
   const orchestrator = buildOrchestrationSegment(input.orchestration);
+  const director = buildDirectorSegment(input.director);
 
   return {
     mode,
     profile,
     policy,
     orchestrator,
+    ...(director ? { director } : {}),
   };
 }
 

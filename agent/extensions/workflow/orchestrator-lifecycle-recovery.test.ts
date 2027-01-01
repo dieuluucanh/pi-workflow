@@ -19,6 +19,8 @@ import {
   beginStop,
   clearRowHold,
   createOrchestratorRun,
+  createSuccessorRunForRecovery,
+  validateObligationRosterCoverage,
   LOGICAL_ROW_MAX_ROWS,
   ORCHESTRATOR_RUN_SCHEMA_VERSION,
   recordRecoveryRow,
@@ -200,10 +202,10 @@ test("restore: v9 round trip, v8 compatibility, future/unknown records stay visi
     schemaVersion: 8,
   };
   const restoredV8 = restoreOrchestratorRun(v8);
-  assert.equal(restoredV8?.schemaVersion, 9);
+  assert.equal(restoredV8?.schemaVersion, 10);
   assert.equal(restoredV8?.phase, "idle");
 
-  const future = restoreOrchestratorRunOutcome({ ...v8, schemaVersion: 10 });
+  const future = restoreOrchestratorRunOutcome({ ...v8, schemaVersion: 11 });
   assert.equal(future.kind, "unreadable");
 
   const unknownPhase = restoreOrchestratorRun({ ...v8, phase: "awaiting-magic" });
@@ -284,6 +286,47 @@ test("recovery: linked row keeps history and inherits the shared round budget", 
   assert.equal(openSource.ok, false);
 
   assert.equal(LOGICAL_ROW_MAX_ROWS, 256);
+});
+
+test("recovery: a sealed successor preserves the full obligation roster with verification-only rows", () => {
+  const created = createOrchestratorRun({
+    title: "sealed",
+    planPath: "/work/.pi/plans/plan.md",
+    steps: [
+      { text: "row one", acceptance: [{ id: "R1", text: "first check", check: { kind: "coverage" } }] },
+      { text: "row two", acceptance: [{ id: "R2", text: "second check", check: { kind: "coverage" } }] },
+    ],
+    now: 1,
+  });
+  const sealed: OrchestratorRun = {
+    ...created,
+    phase: "incomplete",
+    rows: created.rows.map((row, index) =>
+      index === 0
+        ? { ...row, status: "accepted" as const, acceptance: { ...row.acceptance, status: "accepted" as const } }
+        : { ...row, disposition: { kind: "unresolved" as const, reason: "gap", basis: "manual" as const, at: 2, decidedRevision: row.revision } },
+    ),
+  };
+  const recovered = createSuccessorRunForRecovery(sealed, {
+    sourceRunId: sealed.runId,
+    sourceRef: "2",
+    sourceAttemptId: null,
+    sourceRevision: sealed.rows[1]!.revision,
+    remainingWork: "repair the remaining obligation",
+    now: 3,
+  });
+  assert.equal(recovered.ok, true);
+  if (!recovered.ok) return;
+  assert.equal(recovered.run.rows.length, 2, "the full original roster is preserved");
+  assert.equal(recovered.row.ref, "2");
+  assert.equal(recovered.run.obligationRoster?.length, 2);
+  assert.match(recovered.run.rows[0]?.text ?? "", /verification-only/);
+  assert.equal(validateObligationRosterCoverage(recovered.run).ok, true);
+  const tampered = JSON.parse(JSON.stringify(recovered.run));
+  tampered.rows[0].acceptance.items = [];
+  assert.equal(validateObligationRosterCoverage(tampered).ok, false);
+  const restored = restoreOrchestratorRun(JSON.parse(JSON.stringify(recovered.run)));
+  assert.equal(restored?.obligationRoster?.length, 2);
 });
 
 test("recovery: an unknown-history source stays unknown", () => {
@@ -394,5 +437,11 @@ test("tools: the hold and row-resume ports are registered for the parent", async
   const resume = ORCHESTRATOR_TOOLS.find(
     (tool) => tool.name === "orchestrator_resume_row",
   );
-  assert.deepEqual(resume?.parameters.required, ["rowRef", "expectedRevision"]);
+  assert.deepEqual(resume?.parameters.required, [
+    "rowRef",
+    "expectedHoldId",
+    "expectedRevision",
+  ]);
+  assert.ok(ORCHESTRATOR_TOOL_NAMES.includes("orchestrator_resume"));
+  assert.ok(ORCHESTRATOR_TOOL_NAMES.includes("orchestrator_steer"));
 });

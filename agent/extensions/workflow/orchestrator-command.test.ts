@@ -114,23 +114,24 @@ test("guards: start needs Orchestrator mode and refuses an active run", () => {
   assert.match(start.summary, /replaces a completed or cancelled run/);
 });
 
-test("guards: pause needs mode, a bound run and a live child", () => {
+test("guards: pause needs mode and a bound run, never a live child", () => {
   const pause = spec("pause");
   assert.equal(pause.requiresMode, true);
   assert.equal(pause.run, "required");
-  assert.equal(pause.requiresChild, true);
+  assert.equal(pause.requiresChild, false);
 });
 
-test("guards: control verbs require mode and a run; only pause/abort/say need a child", () => {
-  for (const name of ["resume", "abort", "retry", "stop", "say"]) {
+test("guards: control verbs require mode and a run; only abort needs a child", () => {
+  for (const name of ["pause", "resume", "abort", "retry", "stop", "say"]) {
     const entry = spec(name);
     assert.equal(entry.requiresMode, true, name);
     assert.equal(entry.run, "required", name);
   }
-  for (const name of ["pause", "abort", "say"]) {
-    assert.equal(spec(name).requiresChild, true, name);
+  for (const name of ["pause", "resume", "say"]) {
+    assert.equal(spec(name).requiresChild, false, name);
   }
-  for (const name of ["resume", "retry", "stop"]) {
+  assert.equal(spec("abort").requiresChild, true);
+  for (const name of ["retry", "stop"]) {
     assert.equal(spec(name).requiresChild, false, name);
   }
 });
@@ -154,7 +155,8 @@ test("guards: describeOrchestratorGuards names mode, run and child", () => {
   const pause = describeOrchestratorGuards(spec("pause"));
   assert.match(pause, /Orchestrator mode required/);
   assert.match(pause, /a bound run is required/);
-  assert.match(pause, /live or paused child/);
+  assert.doesNotMatch(pause, /live or paused child/);
+  assert.match(describeOrchestratorGuards(spec("abort")), /live or paused child/);
 });
 
 test("view: the enum is child/parent/auto and the guard accepts all three", () => {
@@ -401,10 +403,10 @@ test("help: no hyphenated aliases and no cancel usage line", () => {
 test("help: one verb prints its usage, summary and guards", () => {
   const help = formatOrchestratorHelp("pause");
   assert.match(help, /^Usage: \/orchestrator pause$/m);
-  assert.match(help, /pause the live Build child/i);
+  assert.match(help, /pause the run at the parent/i);
   assert.match(help, /Guards: Orchestrator mode required/);
   assert.match(help, /a bound run is required/);
-  assert.match(help, /live or paused child/);
+  assert.doesNotMatch(help, /live or paused child/);
   assert.match(help, /Run \/orchestrator help for every verb/);
 });
 

@@ -96,6 +96,12 @@ export function reviewHandoffRecovery(input: {
       reason: "the browser review is no longer available",
     };
   }
+  if (input.pendingHash !== undefined && input.currentHash === undefined) {
+    return {
+      action: "clear",
+      reason: "the reviewed plan snapshot is unavailable",
+    };
+  }
   if (
     input.pendingHash !== undefined &&
     input.currentHash !== undefined &&
@@ -104,6 +110,17 @@ export function reviewHandoffRecovery(input: {
     return {
       action: "clear",
       reason: "the plan changed since the review opened",
+    };
+  }
+  if (
+    input.status === "completed" &&
+    input.approved === true &&
+    input.pendingHash === undefined &&
+    input.currentHash === undefined
+  ) {
+    return {
+      action: "clear",
+      reason: "the reviewed plan snapshot is unavailable",
     };
   }
   if (input.status === "pending") {

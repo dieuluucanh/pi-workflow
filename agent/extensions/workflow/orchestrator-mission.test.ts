@@ -22,6 +22,16 @@ test("the mission remains valid without a multi-root set", () => {
   assert.match(text, /orchestrator_start/);
 });
 
+test("the mission requires prerequisites, a fresh state read and truthful pause/resume semantics", () => {
+  const text = buildOrchestratorMission({ phase: "paused", runId: "r1" });
+  assert.match(text, /prerequisites literally/i);
+  assert.match(text, /generic \"pls continue\" does not waive a specific earlier condition/i);
+  assert.match(text, /fresh orchestrator_status read/i);
+  assert.match(text, /warm paused→resume and a boundary-decision reconcile consume NO round/i);
+  assert.match(text, /resume never unconditionally starts a repair round and never clears a held row/i);
+  assert.match(text, /A released abort has no warm route/i);
+});
+
 test("the mission describes the dispatcher contract, not the frozen engine", () => {
   const text = buildOrchestratorMission({ phase: "idle" });
   assert.match(text, /one row is one repository root/i);
@@ -61,7 +71,7 @@ test("the mission teaches the canonical Orchestrator grammar", () => {
     text,
     /\/orchestrator pause, resume, abort, view, inspect\./,
   );
-  assert.match(text, /\/orchestrator resume continues a warm PAUSED invocation/);
+  assert.match(text, /\/orchestrator resume or orchestrator_resume/);
   assert.doesNotMatch(
     text,
     /\/orchestrator-(?:pause|resume|abort|view)\b/,
@@ -113,10 +123,10 @@ test("the mission teaches that a terminal run is replaceable", () => {
 });
 
 test("the mission version is bumped for the contract change", () => {
-  assert.equal(ORCHESTRATOR_MISSION_VERSION, 13);
+  assert.equal(ORCHESTRATOR_MISSION_VERSION, 14);
   assert.match(
     buildOrchestratorMission({ phase: "unbound" }),
-    /mission v13/,
+    /mission v14/,
   );
 });
 

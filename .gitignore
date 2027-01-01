@@ -1,12 +1,15 @@
 # pi runtime — machine-local (regenerated)
 plans/
 .pi/plans/
+.evidence/
 agent/runtime/
 agent/sessions/
 agent/memory/
+agent/worktrees/
 sessions/
 agent/checkpoints/
 checkpoints/
+.pty-check/
 # dependencies — ignore at any depth (workflow, npm, future extensions)
 **/node_modules/
 # jiti / build caches

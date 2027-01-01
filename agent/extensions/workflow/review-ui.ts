@@ -41,6 +41,24 @@ export const REVIEW_MODE_ENTRY_TYPE = "workflow-review-mode";
 export const REVIEW_TRANSCRIPT_ENTRY_TYPE = "workflow-review-transcript";
 /** Custom entry type for the durable live model-switch audit (see index.ts). */
 export const MODEL_SWITCH_ENTRY_TYPE = "workflow-model-switch";
+/** Custom entry type for a steer delivered to a Director child. */
+export const DIRECTOR_TRANSCRIPT_ENTRY = "workflow-director-transcript";
+/** Custom entry type for a worktree prepare fallback (one warning + entry). */
+export const WORKTREE_DIAGNOSTIC_ENTRY = "workflow-worktree-diagnostic";
+
+/** Bounded data shape for a `workflow-worktree-diagnostic` entry. */
+export interface WorktreeDiagnosticEntryData {
+  at: number;
+  scope: "reviewer" | "builder";
+  message: string;
+}
+
+/** Bounded data shape for a `workflow-director-transcript` entry. */
+export interface DirectorTranscriptEntryData {
+  at: number;
+  kind: "steer";
+  text: string;
+}
 
 /**
  * True only for terminal Pi (an interactive TUI on a real terminal).
@@ -101,6 +119,12 @@ export interface ModelSwitchEntryData {
   changed?: boolean;
   error?: string;
   reason?: string;
+  outcome?: string;
+  revision?: number;
+  ownerRole?: string;
+  ownerSessionId?: string;
+  requested?: string;
+  applied?: string;
   at?: number;
 }
 
@@ -398,9 +422,32 @@ export function formatModelSwitchEntry(
   const changed = data?.changed === true;
   const color: ThemeColor = !ok ? "warning" : changed ? "accent" : "muted";
   const title = theme.fg(color, theme.bold("▌ MODEL SWITCH"));
-  let detail = `${owner}: ${from} → ${to}`;
-  if (!ok) detail += " refused";
-  else if (!changed) detail += " (unchanged)";
+  const ownerRole =
+    typeof data?.ownerRole === "string" && data.ownerRole
+      ? data.ownerRole
+      : owner;
+  const appliedLabel =
+    typeof data?.applied === "string" && data.applied
+      ? data.applied
+      : to;
+  let detail = `${ownerRole}: ${from} → ${appliedLabel}`;
+  if (typeof data?.outcome === "string" && data.outcome) {
+    detail += ` [${data.outcome}]`;
+  } else if (!ok) {
+    detail += " refused";
+  } else if (!changed) {
+    detail += " (unchanged)";
+  }
+  if (typeof data?.revision === "number") {
+    detail += ` r${data.revision}`;
+  }
+  if (
+    typeof data?.ownerSessionId === "string" &&
+    data.ownerSessionId &&
+    data.ownerSessionId !== ownerRole
+  ) {
+    detail += ` · ${data.ownerSessionId}`;
+  }
   if (typeof data?.error === "string" && data.error) {
     detail += ` — ${data.error}`;
   } else if (typeof data?.reason === "string" && data.reason) {
@@ -410,6 +457,64 @@ export function formatModelSwitchEntry(
 }
 
 const MAX_SUMMARY_FINDINGS = 15;
+
+/** Render one `workflow-director-transcript` entry (a delivered steer). */
+export function formatDirectorTranscriptEntry(
+  data: DirectorTranscriptEntryData | undefined,
+  theme: ThemeLike,
+): string[] {
+  const text = typeof data?.text === "string" ? data.text.trim() : "";
+  const body =
+    text.length > 600 ? `${text.slice(0, 600)}…` : text || "(empty)";
+  return [
+    theme.fg("accent", theme.bold("▌ DIRECTOR → CHILD")) +
+      theme.fg("muted", "  steer"),
+    theme.fg("text", body),
+  ];
+}
+
+/** Render one `workflow-worktree-diagnostic` entry (the legacy fallback). */
+export function formatWorktreeDiagnosticEntry(
+  data: WorktreeDiagnosticEntryData | undefined,
+  theme: ThemeLike,
+): string[] {
+  const message =
+    typeof data?.message === "string" && data.message.trim()
+      ? data.message.trim()
+      : "unknown error";
+  const scope = data?.scope === "builder" ? "builder" : "reviewer";
+  return [
+    theme.fg("warning", theme.bold("▌ SESSION WORKTREE")) +
+      theme.fg("muted", `  ${scope} · in-memory fallback`),
+    theme.fg("text", message.slice(0, 600)),
+  ];
+}
+
+/** Register the worktree-diagnostic renderer (idempotent). */
+export function registerWorktreeDiagnosticRenderer(
+  host: EntryRendererHost,
+): void {
+  host.registerEntryRenderer<WorktreeDiagnosticEntryData>(
+    WORKTREE_DIAGNOSTIC_ENTRY,
+    (entry, _options, theme) =>
+      createReviewEntryComponent(
+        formatWorktreeDiagnosticEntry(entry?.data, theme),
+      ),
+  );
+}
+
+/** Register the Director transcript renderer (idempotent, like the others). */
+export function registerDirectorTranscriptRenderers(
+  host: EntryRendererHost,
+): void {
+  host.registerEntryRenderer<DirectorTranscriptEntryData>(
+    DIRECTOR_TRANSCRIPT_ENTRY,
+    (entry, _options, theme) =>
+      createReviewEntryComponent(
+        formatDirectorTranscriptEntry(entry?.data, theme),
+      ),
+  );
+}
 
 /** Render the `workflow-review-submitted` audit entry as a dated summary card. */
 export function formatReviewSubmittedEntry(

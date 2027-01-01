@@ -47,42 +47,17 @@
     "command-code": {
       "baseUrl": "https://api.commandcode.ai/provider/v1",
       "name": "Command-Code",
+      "api": "openai-completions"
+    },
+    "ai-z8": {
+      "baseUrl": "https://ai-gw.tail9927eb.ts.net/v1",
+      "name": "ai-z8",
       "api": "openai-completions",
-      "models": [
-        {
-          "id": "deepseek/deepseek-v4.1-flash",
-          "name": "DeepSeek V4.1 Flash (CommandCode)",
-          "reasoning": true,
-          "thinkingLevelMap": {
-            "off": "off",
-            "minimal": null,
-            "low": "low",
-            "medium": null,
-            "high": "high",
-            "xhigh": null,
-            "max": "max"
-          },
-          "input": [
-            "text",
-            "image"
-          ],
-          "cost": {
-            "input": 0.15,
-            "output": 0.6,
-            "cacheRead": 0.003,
-            "cacheWrite": 0
-          },
-          "contextWindow": 1000000,
-          "maxTokens": 65536,
-          "compat": {
-            "supportsStore": false,
-            "supportsDeveloperRole": false,
-            "supportsReasoningEffort": true,
-            "thinkingFormat": "openai",
-            "maxTokensField": "max_tokens"
-          }
-        }
-      ]
+      "apiKey": "$AI_Z8_API_KEY",
+      "compat": {
+        "supportsReasoningEffort": true,
+        "thinkingFormat": "openai"
+      }
     }
   }
 }

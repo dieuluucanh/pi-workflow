@@ -85,7 +85,10 @@ export interface HandoffPlanEntryData {
 /**
  * What the user decided about the PLAN in the native question.
  *
- * There is deliberately no `execute` variant: approval is not execution.
+ * There is deliberately no `execute` variant: approval is not a destination
+ * choice. A Director roadmap is the one exception — its decision carries a
+ * proven `origin` and approval starts the Director run in the same session;
+ * the QUESTION still only answers approve/refine/dismiss.
  */
 export type HandoffChoice =
   | { choice: "approve" }
@@ -109,6 +112,29 @@ export interface HandoffQuestionInput {
    * when present, so converged and non-negotiated handoffs are unchanged.
    */
   revisionNote?: string;
+  /**
+   * The Director approval question only: approval starts the Director run in
+   * this session. The result is still approve/refine/dismiss — no destination
+   * row is added.
+   */
+  directorRoadmap?: boolean;
+  /**
+   * The bounded Director session-scope lines shown WITH the roadmap approval:
+   * environment, workspace, provider/model, limits, verification, research
+   * egress, corrective work and exclusions. Facts only; never a secret.
+   */
+  directorScope?: readonly string[];
+  /**
+   * The ordered roster proposed beside this exact plan body, when authored.
+   * Approving the pair approves BOTH the Markdown and this roster.
+   */
+  roster?: {
+    count: number;
+    rosterSha256: string;
+    bodyHash: string;
+    /** The ordered milestones, so the human sees the complete pair. */
+    milestones: readonly { text: string; notes?: string }[];
+  };
 }
 
 function normalize(value: string): string {
@@ -186,15 +212,45 @@ export function buildHandoffQuestion(
     lines.push(`Review: ${input.verdict.trim()}${count}`);
   }
   lines.push("The plan is printed above in the transcript — scroll up to read it.");
+  if (input.roster !== undefined) {
+    const listed = input.roster.milestones.slice(0, 20);
+    lines.push(
+      `Roster: ${input.roster.count} milestone(s), identity ${input.roster.rosterSha256.slice(
+        0,
+        12,
+      )} beside body ${input.roster.bodyHash}. Approving approves BOTH the plan and this roster.`,
+      ...listed.map(
+        (entry, position) =>
+          `${position + 1}. ${entry.text}${
+            entry.notes === undefined ? "" : ` — ${entry.notes}`
+          }`,
+      ),
+      ...(input.roster.milestones.length > listed.length
+        ? [`… and ${input.roster.milestones.length - listed.length} more`]
+        : []),
+    );
+  }
   if (typeof input.revisionNote === "string" && input.revisionNote.trim()) {
     lines.push(input.revisionNote.trim());
   }
-  lines.push("Approving the plan is not execution: you choose where it runs next.");
+  const directorRoadmap = input.directorRoadmap === true;
+  lines.push(
+    directorRoadmap
+      ? "Approving starts the Director run in THIS session — there is no execution chooser. The Director then dispatches Planner/Orchestrator children per milestone."
+      : "Approving the plan is not execution: you choose where it runs next.",
+  );
+  if (directorRoadmap && (input.directorScope ?? []).length > 0) {
+    lines.push(
+      "Session scope this approval covers:",
+      ...(input.directorScope ?? []).slice(0, 8),
+    );
+  }
   const options: QuestionnaireOption[] = [
     {
       label: HANDOFF_APPROVE_LABEL,
-      description:
-        "Approve this plan, then choose Orchestrator (in-process child per step) or direct Build",
+      description: directorRoadmap
+        ? "Approve this roadmap and start the Director run (same session)"
+        : "Approve this plan, then choose Orchestrator (in-process child per step) or direct Build",
     },
     {
       label: HANDOFF_FEEDBACK_LABEL,

@@ -374,3 +374,79 @@ test("continue: a released child refuses without consuming a round or a revision
     );
   });
 });
+
+function builderNodes(b: Boot): Array<{
+  nodeId: string;
+  status: string;
+  sessionId: string;
+  refs?: { runId?: string; rowRef?: string; attemptId?: string };
+}> {
+  const agentDir = path.join(path.dirname(b.cwd), "agent");
+  const base = path.join(agentDir, "worktrees");
+  if (!fs.existsSync(base)) return [];
+  const out: Array<any> = [];
+  for (const root of fs.readdirSync(base)) {
+    const nodesDir = path.join(base, root, "nodes");
+    if (!fs.existsSync(nodesDir)) continue;
+    for (const file of fs.readdirSync(nodesDir)) {
+      if (!file.endsWith(".json")) continue;
+      const node = JSON.parse(fs.readFileSync(path.join(nodesDir, file), "utf8"));
+      if (node.role === "builder") out.push(node);
+    }
+  }
+  return out;
+}
+
+test("continue: warm continuation advances the single node attempt and keeps handle guards live", async () => {
+  let promptIndex = 0;
+  await withBoot(
+    {
+      holdPrompt: true,
+      onPrompt: (_text, session) => {
+        promptIndex += 1;
+        if (promptIndex === 2) session.settle("second recorded report");
+      },
+    },
+    async (b) => {
+      await dispatchThenReport(b);
+      const beforeNodes = builderNodes(b);
+      assert.equal(beforeNodes.length, 1);
+      assert.equal(beforeNodes[0]?.status, "reported");
+      assert.equal(beforeNodes[0]?.refs?.attemptId, lastRun(b).rows[0]?.attempts[0]?.attemptId);
+      const continued = await callTool(b, "orchestrator_continue", {
+        rowRef: "1",
+        repair: "finish the continued check",
+      });
+      assert.match(continued.text, /Continued row 1/);
+      await settleTicks();
+      const after = lastRun(b);
+      const second = after.rows[0]?.attempts[1];
+      assert.ok(second && second.kind === "continue");
+      const nodes = builderNodes(b);
+      assert.equal(nodes.length, 1, "no second worktree node for the warm continuation");
+      assert.equal(nodes[0]?.refs?.attemptId, second.attemptId);
+      assert.equal(nodes[0]?.status, "reported", "continued attempt still updates status");
+      assert.equal(after.rows[0]?.attempts[0]?.outcome, "reported", "earlier attempt remains in native ledger");
+    },
+  );
+});
+
+test("continue: a rejected continuation leaves the node current attempt and status unchanged", async () => {
+  await withBoot({ holdPrompt: true }, async (b) => {
+    await dispatchThenReport(b);
+    const before = builderNodes(b);
+    assert.equal(before.length, 1);
+    const beforeAttempt = before[0]?.refs?.attemptId;
+    const beforeStatus = before[0]?.status;
+    const refused = await callTool(b, "orchestrator_continue", {
+      rowRef: "1",
+      repair: "x".repeat(4_001),
+    });
+    assert.equal(refused.details.code, "invalid");
+    assert.match(refused.text, /bounded|4000|too long/i);
+    const after = builderNodes(b);
+    assert.equal(after.length, 1);
+    assert.equal(after[0]?.refs?.attemptId, beforeAttempt);
+    assert.equal(after[0]?.status, beforeStatus);
+  });
+});

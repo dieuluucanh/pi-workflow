@@ -19,6 +19,11 @@
 import { randomUUID } from "node:crypto";
 import type { ProviderSeedResult } from "./review-providers.ts";
 import { seedChildRuntimeProviders } from "./review-providers.ts";
+import type { PerfRecorder } from "./orchestrator-perf.ts";
+import {
+  WORKFLOW_TURN_BINDING_ENTRY,
+  type DirectorTurnBinding,
+} from "./session-lineage.ts";
 import {
   childModelLabel,
   type ChildContextUsage,
@@ -26,6 +31,17 @@ import {
   type ChildRuntimeStats,
   type ChildTokenTotals,
 } from "./child-stats.ts";
+import {
+  WORKFLOW_QUESTION_ENTRY,
+  type WorkflowQuestion,
+} from "./director-protocol.ts";
+import {
+  claimNestedRunCleanup,
+  readNestedRunState as readNestedRunPortState,
+  stampNestedRunLease,
+  type DirectorNestedRunState,
+  type NestedRunPortLease,
+} from "./director-nested-run-port.ts";
 
 /**
  * Structural handle on the Pi SDK. Erased at compile time so importing this
@@ -62,25 +78,85 @@ export type ReviewSdkLoader = InProcessChildSdkLoader;
  * (or a test double) still satisfies the handle. Callers must treat `undefined`
  * as "this session cannot report/switch" rather than as a failure.
  */
+/** A bounded, read-only view of the child's live active branch. */
+export interface ChildBranchView {
+  /** The manager's current leaf, when the host reports one. */
+  readonly leafId?: string;
+  /** Active-branch entries, oldest first. Bounded by `CHILD_BRANCH_ENTRY_LIMIT`. */
+  readonly entries: readonly unknown[];
+  /** True when older entries were dropped from this view. */
+  readonly truncated: boolean;
+}
+
+/** Upper bound on branch entries a parent may read in one settlement check. */
+export const CHILD_BRANCH_ENTRY_LIMIT = 2_000;
+
 export interface InProcessChildSession {
   readonly sessionId: string;
+  /** The persisted session file, when the caller supplied a file-backed manager. */
+  readonly sessionFile?: string;
   /** The model this session is actually running (launch label as fallback). */
   readonly modelLabel: string;
+  /**
+   * Append one host-owned turn binding to this child's own branch. The parent
+   * calls this BEFORE prompting, so a warm turn carries the attempt/turn the
+   * parent actually admitted. Returns false when the host exposes no writable
+   * session manager (a pre-change child), which the caller treats as a typed
+   * admission refusal. Never throws.
+   */
+  appendTurnBinding?(binding: DirectorTurnBinding): boolean;
+  /** Host-owned durable answer receipt/tombstone for a Planner question. */
+  appendQuestionReceipt?(receipt: WorkflowQuestion): boolean;
   /** Subscribe to the session's event stream. Returns an unsubscribe function. */
   subscribe(listener: (event: unknown) => void): () => void;
+  /**
+   * Host-owned projection of this retained child's native run, when this child
+   * is an in-process Orchestrator with a live nested-run registration. The
+   * parent never reads another instance's closure directly.
+   */
+  readNestedRunState?(): DirectorNestedRunState | undefined;
+  /**
+   * The lease stamped on this child's live manager. The parent claims cleanup
+   * through it instead of a module-local registry, so independent extension
+   * evaluations cannot miss the handshake.
+   */
+  readonly nestedRunLease?: NestedRunPortLease;
+  /**
+   * The live session's active branch. This is the ONLY authoritative settlement
+   * cursor: callers capture the leaf before prompting and read the entries that
+   * follow. Absent on a test double or a host that exposes no manager.
+   */
+  branch?(): ChildBranchView | undefined;
   /** Send a prompt. Queues as a steer when the session is already streaming. */
   prompt(text: string): Promise<void>;
   /** Send a prompt that is delivered only after the current run stops. */
   followUp(text: string): Promise<void>;
   /** Cancel the in-flight run. Never throws. */
   abort(): Promise<void>;
+  /**
+   * Tool calls currently executing, when the SDK reports them or the event
+   * stream exposes start/end pairs. Used for truthful `pausing` evidence; an
+   * empty list is not proof that no tool is running.
+   */
+  pendingToolCalls?(): readonly string[];
   isStreaming(): boolean;
   /** Unsubscribe and release. Never throws, safe to call twice. */
   dispose(): void;
+  /**
+   * Awaitable release: resolves only after the host runtime (and any SDK
+   * shutdown handlers) has finished. Absent on a double/host without one.
+   */
+  disposeAsync?(): Promise<void>;
   /** The model/thinking the session is running right now. */
   currentModel?(): ChildModelRef | undefined;
   /** Current context usage and cumulative tokens, when the SDK reports them. */
   stats?(): ChildRuntimeStats | undefined;
+  /**
+   * Public-API proof that the exact original kickoff entry is still in the
+   * active branch with no compaction/summary after it. Usage is NOT returned:
+   * `stats().context` stays the single usage surface.
+   */
+  contextProof?(): ChildContextProof;
   /**
    * Switch the live session's model (and thinking) WITHOUT aborting it.
    * Auth happens inside the session's own runtime; a model already resolved
@@ -177,6 +253,11 @@ export interface CreateInProcessChildSessionOptions {
   /** Exact initial tool selection (built-in + custom names). Omit for host defaults. */
   tools?: string[];
   customTools?: unknown[];
+  /**
+   * Optional, default-off performance recorder. Only the bootstrap span is
+   * recorded here; the caller owns the recorder and its gate.
+   */
+  perf?: PerfRecorder;
   /** Names that MUST be active after creation; a missing one fails the child. */
   requiredTools?: string[];
 
@@ -223,6 +304,13 @@ export interface CreateInProcessChildSessionOptions {
   onDispose?: () => void;
   /** Injectable for tests; defaults to a real dynamic import. */
   loadSdk?: InProcessChildSdkLoader;
+
+  /**
+   * Memory-only nested-run lease for a retained Orchestrator child. Stamped on
+   * its live manager so the child extension attaches its reader on its own
+   * `session_start`; the parent handle reads through the same lease.
+   */
+  nestedRunLease?: NestedRunPortLease;
 }
 
 export interface CreateInProcessChildSessionResult {
@@ -552,12 +640,96 @@ interface RawChildSession {
   thinkingLevel?: unknown;
   getSessionStats?: () => unknown;
   getContextUsage?: () => unknown;
+  sessionManager?: { getBranch?: () => unknown };
   modelRuntime?: { getModel?: (provider: string, id: string) => unknown };
   setModel?: (
     model: unknown,
     options?: { persist?: boolean },
   ) => Promise<void> | void;
   setThinkingLevel?: (level: string, options?: { persist?: boolean }) => void;
+}
+
+export type ChildContextProofReason =
+  | "ok"
+  | "unsupported"
+  | "no-kickoff"
+  | "compacted";
+
+export interface ChildContextProof {
+  proved: boolean;
+  reason: ChildContextProofReason;
+  branchLeafId?: string;
+}
+
+function contextEntryText(entry: unknown): string {
+  if (!entry || typeof entry !== "object") return "";
+  const record = entry as Record<string, unknown>;
+  const message = record.message as Record<string, unknown> | undefined;
+  const content = message?.content ?? record.content;
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    return content
+      .map((block) => {
+        const part = block as Record<string, unknown> | undefined;
+        return typeof part?.text === "string" ? part.text : "";
+      })
+      .join("\n");
+  }
+  return "";
+}
+
+function isCompactionEntry(entry: unknown): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  const record = entry as Record<string, unknown>;
+  const type = typeof record.type === "string" ? record.type : "";
+  if (type === "compaction" || type === "summary") return true;
+  if (record.compacted === true) return true;
+  const message = record.message as Record<string, unknown> | undefined;
+  return message?.type === "compaction";
+}
+
+/**
+ * Prove, only over public session APIs, that the active branch still carries
+ * the exact kickoff entry and no compaction/summary follows it. A missing API,
+ * a missing entry or a disqualifying entry is a typed refusal, never a guess.
+ */
+function proveChildContext(
+  s: RawChildSession,
+  kickoff: string | undefined,
+): ChildContextProof {
+  const manager = s.sessionManager;
+  if (!manager || typeof manager.getBranch !== "function") {
+    return { proved: false, reason: "unsupported" };
+  }
+  if (!kickoff) return { proved: false, reason: "no-kickoff" };
+  let branch: unknown;
+  try {
+    branch = manager.getBranch();
+  } catch {
+    return { proved: false, reason: "unsupported" };
+  }
+  if (!Array.isArray(branch)) return { proved: false, reason: "unsupported" };
+  const kickoffIndex = branch.findIndex((entry) =>
+    contextEntryText(entry).includes(kickoff),
+  );
+  if (kickoffIndex < 0) return { proved: false, reason: "no-kickoff" };
+  for (let index = kickoffIndex + 1; index < branch.length; index += 1) {
+    if (isCompactionEntry(branch[index])) {
+      return { proved: false, reason: "compacted" };
+    }
+  }
+  const last = branch[branch.length - 1] as Record<string, unknown> | undefined;
+  const leaf =
+    typeof last?.id === "string"
+      ? last.id
+      : typeof last?.entryId === "string"
+        ? last.entryId
+        : undefined;
+  return {
+    proved: true,
+    reason: "ok",
+    ...(leaf ? { branchLeafId: leaf } : {}),
+  };
 }
 
 /** The model the raw session is running, or undefined when not exposed. */
@@ -707,6 +879,17 @@ function mergeRequestedThinking(
     : { ...actual };
 }
 
+function readSessionFile(manager: unknown): string | undefined {
+  const get = (manager as { getSessionFile?: unknown })?.getSessionFile;
+  if (typeof get !== "function") return undefined;
+  try {
+    const value = (get as () => unknown).call(manager);
+    return typeof value === "string" && value.trim() ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Wrap a raw AgentSession in the narrow child handle. `dispose` is idempotent
  * and never throws; a disposed session ignores later prompts.
@@ -717,18 +900,92 @@ export function wrapAgentSession(
   sessionId: string,
   onDispose?: () => void,
   runtimeDispose?: (session: unknown) => void | Promise<void>,
+  sessionFile?: string,
+  sessionManager?: unknown,
+  nestedRunLease?: NestedRunPortLease,
 ): InProcessChildSession {
   const s = raw as RawChildSession;
   let disposed = false;
+  /** The exact first prompt (the kickoff entry) this child received. */
+  let firstPrompt: string | undefined;
+  let releasePromise: Promise<void> | undefined;
   const unsubscribers: Array<() => void> = [];
+  /** Tool calls observed as started but not yet finished (bounded). */
+  const pendingTools = new Map<string, string>();
+  let toolSequence = 0;
   return {
     sessionId,
+    ...(sessionFile === undefined ? {} : { sessionFile }),
+    ...(nestedRunLease === undefined ? {} : { nestedRunLease }),
     // The model the session actually runs, not just what was requested.
     get modelLabel() {
       return childModelLabel(readRawChildModel(s), modelLabel);
     },
+    branch() {
+      if (disposed) return undefined;
+      const manager = sessionManager as
+        | {
+            getBranch?: () => unknown;
+            getLeafId?: () => unknown;
+          }
+        | undefined;
+      if (!manager || typeof manager.getBranch !== "function") return undefined;
+      try {
+        const all = manager.getBranch();
+        if (!Array.isArray(all)) return undefined;
+        const truncated = all.length > CHILD_BRANCH_ENTRY_LIMIT;
+        const entries = truncated
+          ? all.slice(all.length - CHILD_BRANCH_ENTRY_LIMIT)
+          : all;
+        const leaf =
+          typeof manager.getLeafId === "function" ? manager.getLeafId() : null;
+        return {
+          ...(typeof leaf === "string" && leaf ? { leafId: leaf } : {}),
+          entries,
+          truncated,
+        };
+      } catch {
+        return undefined;
+      }
+    },
     subscribe(listener) {
-      const un = s.subscribe(listener);
+      const un = s.subscribe((event: unknown) => {
+        // Track start/end pairs for truthful pause evidence. The upstream
+        // listener still receives every event unchanged.
+        const record =
+          event && typeof event === "object"
+            ? (event as Record<string, unknown>)
+            : undefined;
+        const type = typeof record?.type === "string" ? record.type : "";
+        if (type === "tool_execution_start") {
+          const name =
+            typeof record?.toolName === "string" ? record.toolName : "tool";
+          const id =
+            typeof record?.toolCallId === "string" && record.toolCallId
+              ? record.toolCallId
+              : `${name}@${(toolSequence += 1)}`;
+          pendingTools.set(id, name);
+        } else if (type === "tool_execution_end") {
+          const name =
+            typeof record?.toolName === "string" ? record.toolName : "";
+          const id =
+            typeof record?.toolCallId === "string" ? record.toolCallId : "";
+          if (id && pendingTools.has(id)) pendingTools.delete(id);
+          else {
+            for (const [key, value] of pendingTools) {
+              if (!name || value === name) {
+                pendingTools.delete(key);
+                break;
+              }
+            }
+          }
+        }
+        try {
+          listener(event);
+        } catch {
+          /* a listener failure must not break the child stream */
+        }
+      });
       if (disposed) {
         try {
           un();
@@ -742,6 +999,7 @@ export function wrapAgentSession(
     },
     async prompt(text) {
       if (disposed) return;
+      if (firstPrompt === undefined) firstPrompt = text;
       if (s.isStreaming) await s.prompt(text, { streamingBehavior: "steer" });
       else await s.prompt(text);
     },
@@ -756,11 +1014,51 @@ export function wrapAgentSession(
         /* aborted sessions can throw; cancellation is best-effort */
       }
     },
+    appendTurnBinding(binding: DirectorTurnBinding) {
+      if (disposed) return false;
+      const manager = sessionManager as
+        | { appendCustomEntry?: (customType: string, data?: unknown) => unknown }
+        | undefined;
+      if (!manager || typeof manager.appendCustomEntry !== "function") {
+        return false;
+      }
+      try {
+        manager.appendCustomEntry(WORKFLOW_TURN_BINDING_ENTRY, binding);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    appendQuestionReceipt(receipt: WorkflowQuestion) {
+      if (disposed) return false;
+      const manager = sessionManager as
+        | { appendCustomEntry?: (customType: string, data?: unknown) => unknown }
+        | undefined;
+      if (!manager || typeof manager.appendCustomEntry !== "function") return false;
+      try {
+        manager.appendCustomEntry(WORKFLOW_QUESTION_ENTRY, receipt);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    readNestedRunState() {
+      if (disposed || !nestedRunLease) return undefined;
+      return readNestedRunPortState(nestedRunLease);
+    },
     isStreaming() {
       return !disposed && Boolean(s.isStreaming);
     },
+    pendingToolCalls() {
+      if (disposed) return [];
+      return [...pendingTools.values()];
+    },
     currentModel() {
       return disposed ? undefined : readRawChildModel(s);
+    },
+    contextProof(): ChildContextProof {
+      if (disposed) return { proved: false, reason: "unsupported" };
+      return proveChildContext(s, firstPrompt);
     },
     stats(): ChildRuntimeStats | undefined {
       if (disposed) return undefined;
@@ -787,13 +1085,64 @@ export function wrapAgentSession(
       return switchRawChildModel(s, provider, id, thinking, preResolvedModel);
     },
     dispose() {
-      if (disposed) return;
-      disposed = true;
-      for (const un of unsubscribers.splice(0)) {
+      void releaseChild();
+    },
+    disposeAsync() {
+      return releaseChild();
+    },
+  };
+
+  /** Idempotent release; the first call owns the promise every caller awaits. */
+  function releaseChild(): Promise<void> {
+    if (disposed) return releasePromise ?? Promise.resolve();
+    disposed = true;
+    for (const un of unsubscribers.splice(0)) {
+      try {
+        un();
+      } catch {
+        /* ignore */
+      }
+    }
+    // Legacy contract: a plain child handle still disposes synchronously.
+    // A leased child must drain owned descendants BEFORE the host runtime
+    // tears the coordinator down, so its release stays awaitable.
+    if (!nestedRunLease) {
+      let started: void | Promise<void>;
+      try {
+        started = runtimeDispose ? runtimeDispose(raw) : s.dispose?.();
+      } catch {
+        started = undefined;
+      }
+      // The legacy contract runs the caller's teardown synchronously too.
+      try {
+        onDispose?.();
+      } catch {
+        /* teardown is best-effort */
+      }
+      releasePromise = (async () => {
         try {
-          un();
+          await started;
         } catch {
           /* ignore */
+        }
+      })();
+      return releasePromise;
+    }
+    releasePromise = (async () => {
+      // Drain owned descendants BEFORE the host runtime tears this session
+      // down. The claim is retained by the lease, so a failed/partial drain is
+      // still visible to the parent's retry instead of being reported as done.
+      if (nestedRunLease) {
+        const claim = claimNestedRunCleanup(nestedRunLease);
+        try {
+          await claim?.drain?.();
+        } catch {
+          /* the parent re-observes the same claim; never claim it succeeded */
+        }
+        try {
+          claim?.teardown?.();
+        } catch {
+          /* teardown is best-effort */
         }
       }
       // Release the SDK session through the host runtime when it supplies a
@@ -801,15 +1150,9 @@ export function wrapAgentSession(
       // otherwise fall back to the SDK session's own disposer.
       try {
         if (runtimeDispose) {
-          const result = runtimeDispose(raw);
-          if (result && typeof (result as Promise<unknown>).catch === "function") {
-            void (result as Promise<unknown>).catch(() => undefined);
-          }
+          await runtimeDispose(raw);
         } else {
-          const result = s.dispose?.();
-          if (result && typeof (result as Promise<unknown>).catch === "function") {
-            void (result as Promise<unknown>).catch(() => undefined);
-          }
+          await s.dispose?.();
         }
       } catch {
         /* ignore */
@@ -819,8 +1162,9 @@ export function wrapAgentSession(
       } catch {
         /* teardown is best-effort */
       }
-    },
-  };
+    })();
+    return releasePromise;
+  }
 }
 
 /**
@@ -830,6 +1174,8 @@ export function wrapAgentSession(
 export async function createInProcessChildSession(
   options: CreateInProcessChildSessionOptions,
 ): Promise<CreateInProcessChildSessionResult> {
+  const perfBootstrap = options.perf?.begin("child.bootstrap");
+  let bootstrapOk = false;
   const modelLabel = `${options.modelRef.provider}/${options.modelRef.id}`;
   const loadSdk =
     options.loadSdk ??
@@ -920,6 +1266,19 @@ export async function createInProcessChildSession(
     }
 
     const sessionManager = options.sessionManager(sdk, sessionId);
+    if (options.nestedRunLease) {
+      // Refuse at mint/stamp time: a manager that cannot carry the lease would
+      // leave the parent unable to observe or release this child later.
+      if (!stampNestedRunLease(sessionManager, options.nestedRunLease)) {
+        return {
+          ok: false,
+          modelLabel,
+          error:
+            "the child session manager cannot carry the nested-run lease; refusing to create an unobservable child",
+        };
+      }
+    }
+    const createdSessionFile = readSessionFile(sessionManager);
     const settingsManager = createChildSettingsManager(
       sdk,
       options.cwd,
@@ -1135,6 +1494,7 @@ export async function createInProcessChildSession(
       /* ignore: the caller can still validate the session/tools */
     }
 
+    bootstrapOk = true;
     return {
       ok: true,
       modelLabel,
@@ -1147,6 +1507,9 @@ export async function createInProcessChildSession(
         sessionId,
         options.onDispose,
         options.runtimeDispose ?? options.runtimeDispose,
+        createdSessionFile,
+        sessionManager,
+        options.nestedRunLease,
       ),
     };
   } catch (e: unknown) {
@@ -1164,5 +1527,7 @@ export async function createInProcessChildSession(
       modelLabel,
       error: e instanceof Error ? e.message : String(e),
     };
+  } finally {
+    perfBootstrap?.end(bootstrapOk ? "ok" : "failed");
   }
 }
