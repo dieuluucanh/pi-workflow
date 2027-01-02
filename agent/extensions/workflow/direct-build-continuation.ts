@@ -178,7 +178,15 @@ const PROPOSE_ONLY =
 export function detectBuildContinuationIntent(text: string): BuildContinuationIntent {
   const raw = typeof text === "string" ? text.trim() : "";
   if (raw.length === 0) return null;
-  if (raw.startsWith("/")) return null;
+  const leadingToken = raw.split(/\s+/, 1)[0] ?? "";
+  // A POSIX absolute plan path starts with "/" too. Only reject a
+  // leading slash command, not an absolute path with additional segments.
+  if (
+    raw.startsWith("//") ||
+    (raw.startsWith("/") && !leadingToken.slice(1).includes("/"))
+  ) {
+    return null;
+  }
   if (QUOTED.test(raw)) return null;
   if (NEGATED.test(raw)) return null;
   if (/\?/.test(raw)) return null;

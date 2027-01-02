@@ -256,7 +256,7 @@ function checkScripts(dir, pkg, errors) {
     );
     if (res.status !== 0) {
       errors.push(
-        `\`npm run ${script}\` failed:\n${tail(`${res.stdout ?? ""}\n${res.stderr ?? ""}`, 80)}`,
+        `\`npm run ${script}\` failed:\n${tail(`${res.stdout ?? ""}\n${res.stderr ?? ""}`, 400)}`,
       );
     }
   }

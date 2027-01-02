@@ -117,9 +117,12 @@ function isTempPath(value: string, cwd: string, tmpdir: string): boolean {
   if (!value) return false;
   const raw = value;
   if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(raw)) return false; // variable
-  if (/^\/tmp(\/|$)/.test(raw)) return true;
-  if (raw === "/dev/null" || raw === "NUL" || raw === "nul") return true;
   const resolved = canonicalPath(raw, cwd);
+  if (raw === "/dev/null" || raw === "NUL" || raw === "nul") return true;
+  // A workspace path is never disposable, even when the workspace itself
+  // lives below the system temp directory (as CI fixtures do on POSIX).
+  if (isInside(cwd, resolved)) return false;
+  if (/^\/tmp(\/|$)/.test(raw)) return true;
   return isInside(tmpdir, resolved);
 }
 

@@ -95,6 +95,18 @@ test("intent: bare, quoted, negated, questioning and one-step text never arm", (
 
 test("intent: slash commands and empty input are ignored", () => {
   assert.equal(detectBuildContinuationIntent("/build"), null);
+  assert.equal(
+    detectBuildContinuationIntent(
+      "/tmp/project/.pi/plans/fixture-plan.md\npls continue working on this plan",
+    ),
+    "resume",
+  );
+  assert.equal(
+    detectBuildContinuationIntent(
+      "/review /tmp/project/.pi/plans/fixture-plan.md",
+    ),
+    null,
+  );
   assert.equal(detectBuildContinuationIntent("   "), null);
   assert.equal(isExplicitTodoListRequest("continue the current TODO list"), true);
   assert.equal(isExplicitTodoListRequest("keep going"), false);
