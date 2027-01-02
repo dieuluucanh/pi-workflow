@@ -985,8 +985,28 @@ import {
   type ResearchOperation,
 } from "./research-runtime.ts";
 import {
+  createResearchRegistry,
+  decodeResearchRegistry,
+  RESEARCH_REGISTRY_ENTRY,
+  validateResearchCitation,
+  type ResearchRegistry,
+} from "./research-evidence.ts";
+import {
+  assessResearchReport,
+  resolveResearchBudget,
+  type ResearchBudget,
+} from "./research-quality.ts";
+import {
+  reviewResearchReport,
+  type ResearchDirectorReview,
+  type ResearchReviewBasis,
+} from "./research-review.ts";
+import {
+  domainPlannerConstraints,
+  type DomainEvidenceRecord,
+} from "./research-domain.ts";
+import {
   chooseResearchReturnAction,
-  formatResearchFindings,
   revalidateResearchReturnAction,
   type ResearchReturnAction,
 } from "./research-return.ts";
@@ -1749,8 +1769,19 @@ export interface WorkflowExtensionDeps {
   /** Qualified offline retrieval transport for the isolated Researcher, if any. */
   researchTransport?: import("./researcher-leaf.ts").ResearchTransport;
   researchApprovedHosts?: readonly string[];
+  /** Versioned synthetic/approved source registry used by both launch paths. */
+  researchRegistry?: ResearchRegistry;
+  /** Synchronous Director review seam; absence means review remains pending. */
+  researchReview?: (input: {
+    operation: ResearchOperation;
+    report: ResearcherReport;
+    assessment: ReturnType<typeof assessResearchReport>;
+  }) => ResearchDirectorReview;
   /** Explicit policy authorisation for a qualified research deployment. */
   researchPolicyAuthorized?: boolean;
+  /** Optional bounded ceiling and refinement ceiling for deterministic hosts. */
+  researchBudget?: ReturnType<typeof resolveResearchBudget>;
+  researchMaxRounds?: number;
   /** Test seam: run one admitted research operation without a hosted leaf. */
   researchLauncher?: (input: {
     operation: ResearchOperation;
@@ -1878,6 +1909,11 @@ export default function workflowExtension(
   let directorMemory: DirectorMemoryRecord | undefined;
   /** The one legal return action a settled research report proposed. */
   let pendingResearchReturn: ResearchReturnAction | undefined;
+  /** Source registry shared by the hosted leaf and injected launch path. */
+  let researchRegistry: ResearchRegistry =
+    deps.researchRegistry ?? createResearchRegistry({ projectId: "research" });
+  let researchRegistryPersisted = "";
+  const researchUsage = new Map<string, Partial<ResearchBudget>>();
   /** Canonical Supervisor record when the bound run uses that engine. */
   let directorSupervisorRecord:
     | ReturnType<typeof createDirectorSupervisorRecord>
@@ -3855,11 +3891,16 @@ export default function workflowExtension(
         ? {}
         : { attemptId: ownerAtLaunch.attemptId }),
     });
+    const turnText = input.warm && operationRole === "planner"
+      ? [input.text, researchDomainBriefFor(input.ref, "planner")]
+          .filter(Boolean)
+          .join("\n\n")
+      : input.text;
     let launched: ReturnType<typeof launchDirectorTurn> | undefined;
     const startTurn = () => {
       launched = launchDirectorTurn({
       child,
-      text: input.text,
+      text: turnText,
       admission,
       binding,
       stallTimeoutMs,
@@ -10280,20 +10321,23 @@ export default function workflowExtension(
         }
       },
       hasRecon: () => lastManifestRecon > 0,
-      memoryBrief: () =>
-        directorMemory
-          ? buildMemoryBrief(directorMemory, {
-              role: "reviewer",
-              scope: {
-                ...(directorRun?.project
-                  ? { goalRevision: directorRun.project.goal.revision }
-                  : {}),
-                ...(directorRun?.currentRef
-                  ? { milestoneRef: directorRun.currentRef }
-                  : {}),
-              },
-            })
-          : undefined,
+      memoryBrief: () => {
+        const ref = directorRun?.currentRef;
+        return [
+          directorMemory
+            ? buildMemoryBrief(directorMemory, {
+                role: "reviewer",
+                scope: {
+                  ...(directorRun?.project
+                    ? { goalRevision: directorRun.project.goal.revision }
+                    : {}),
+                  ...(ref ? { milestoneRef: ref } : {}),
+                },
+              })
+            : undefined,
+          ref ? researchDomainBriefFor(ref, "reviewer") : undefined,
+        ].filter(Boolean).join("\n\n") || undefined;
+      },
       contextEntries: () => {
         try {
           const branch =
@@ -27675,6 +27719,42 @@ export default function workflowExtension(
     Promise<{ drained: boolean; text: string }>
   >();
 
+  function syncResearchCustody(
+    ref: string,
+    blocker: NonNullable<DirectorMilestone["custodyBlocker"]>,
+  ): void {
+    const owner = `${ref}/${blocker.attemptId}/${blocker.turnToken}/${blocker.childSessionId}`;
+    if (blocker.phase === "released") {
+      // This is the same verified/operator-confirmed release path; admission
+      // is exact-generation and exact-owner guarded by the research runtime.
+      researchRuntime.releaseCustody(true, owner);
+    } else {
+      researchRuntime.noteCustody(owner);
+    }
+  }
+
+  function releaseResearchCustodyFor(ref: string): void {
+    const blocker = directorCustodyBlockerFor(ref)?.blocker;
+    const row = directorRun?.rows.find((candidate) => candidate.ref === ref);
+    const live = directorChild?.state();
+    const custody = researchRuntime.snapshot().custody;
+    if (custody) {
+      const [ownerRef, attemptId, turnToken] = custody.heldBy.split("/");
+      const currentAttempt = live?.attemptId ?? row?.currentAttemptId ?? blocker?.attemptId;
+      const currentTurn = live?.turnToken ?? row?.currentTurnToken ?? blocker?.turnToken;
+      // A settlement may release only its own exact attempt/turn fence. If
+      // identity is unavailable, leave the fence closed rather than guessing.
+      if (
+        ownerRef !== ref ||
+        (currentAttempt !== undefined && currentAttempt !== attemptId) ||
+        (currentTurn !== undefined && currentTurn !== turnToken)
+      ) return;
+      researchRuntime.releaseCustody(true, custody.heldBy);
+      return;
+    }
+    researchRuntime.releaseCustody(true);
+  }
+
   /** Record/refresh the durable custody blocker for one milestone row. */
   function setDirectorCustodyBlocker(
     ref: string,
@@ -27757,7 +27837,10 @@ export default function workflowExtension(
           : {}),
         at: Date.now(),
       });
-      if (applied !== undefined && applied.ok) updateStatusIfBound();
+      if (applied !== undefined && applied.ok) {
+        updateStatusIfBound();
+        syncResearchCustody(ref, blocker);
+      }
       return;
     }
     commitDirectorRun({
@@ -27771,6 +27854,7 @@ export default function workflowExtension(
     });
     persistState();
     updateStatusIfBound();
+    syncResearchCustody(ref, blocker);
   }
 
   /**
@@ -27823,7 +27907,12 @@ export default function workflowExtension(
           : { reason: provenance.reason }),
         at: Date.now(),
       });
-      return applied !== undefined && applied.ok;
+      const released = applied !== undefined && applied.ok;
+      if (released) {
+        const current = directorRun?.rows.find((candidate) => candidate.ref === ref)?.custodyBlocker;
+        if (current) syncResearchCustody(ref, current);
+      }
+      return released;
     }
     commitDirectorRun({
       ...run,
@@ -27848,6 +27937,8 @@ export default function workflowExtension(
       updatedAt: Date.now(),
     });
     persistState();
+    const current = directorRun?.rows.find((candidate) => candidate.ref === ref)?.custodyBlocker;
+    if (current) syncResearchCustody(ref, current);
     return true;
   }
 
@@ -28302,7 +28393,7 @@ export default function workflowExtension(
    * the direct child; a nested leaf/subtree release only calls its owner's
    * control and never touches the direct child.
    */
-  async function resumeDirectorTree(
+  async function resumeDirectorTreeInner(
     input: {
       target?: string;
       identities?: readonly (string | undefined)[];
@@ -28711,6 +28802,14 @@ export default function workflowExtension(
       text,
       warm: true,
     });
+  }
+
+  async function resumeDirectorTree(
+    input: Parameters<typeof resumeDirectorTreeInner>[0],
+  ): ReturnType<typeof resumeDirectorTreeInner> {
+    const result = await resumeDirectorTreeInner(input);
+    if (result.ok) researchRuntime.resume();
+    return result;
   }
 
   /** True when a memory pause scope is still live (the pause path owns it). */
@@ -29180,7 +29279,7 @@ export default function workflowExtension(
     };
   }
 
-  async function resumeDirectorAfterFailure(
+  async function resumeDirectorAfterFailureInner(
     input: { target?: string } = {},
     origin: "host" | "model" = "host",
   ): Promise<
@@ -29440,6 +29539,15 @@ export default function workflowExtension(
     };
   }
 
+  async function resumeDirectorAfterFailure(
+    input: Parameters<typeof resumeDirectorAfterFailureInner>[0],
+    origin: Parameters<typeof resumeDirectorAfterFailureInner>[1] = "host",
+  ): ReturnType<typeof resumeDirectorAfterFailureInner> {
+    const result = await resumeDirectorAfterFailureInner(input, origin);
+    if (result.ok) researchRuntime.resume();
+    return result;
+  }
+
   /** Display-only transcript entry for a delivered steer. */
   function appendDirectorTranscript(text: string): void {
     try {
@@ -29499,6 +29607,9 @@ export default function workflowExtension(
         text: `The child is ${phase}; a message is not queued in that phase.`,
       };
     }
+    researchRuntime.cancelActive("child steering changed the research basis");
+    invalidateResearchReturnsFor(controller.state().milestoneRef);
+    pendingResearchReturn = undefined;
     try {
       await promptChildSession(child, value);
     } catch (error: unknown) {
@@ -29669,6 +29780,17 @@ export default function workflowExtension(
         );
       }
     }
+    // Invalidate every operation-bound pending return as well as the legacy
+    // projection. Late receipts may remain history, but cannot be consumed
+    // against the superseded goal/plan/owner.
+    for (const operation of researchRuntime.snapshot().operations) {
+      if (operation.pendingReturn) {
+        researchRuntime.invalidateReturn(operation.id, "steering changed the goal or plan basis");
+      }
+    }
+    pendingResearchReturn = undefined;
+    researchRuntime.cancelActive("steering changed the research basis");
+    cancelActiveResearchLeaf("steering changed the research basis");
     // The live delegation follows the goal: a restrictive change narrows it
     // immediately; a material goal change revokes it so the delta needs a new,
     // specific human answer. An internal roadmap amendment that leaves the
@@ -29792,6 +29914,7 @@ export default function workflowExtension(
     }
     const marked = controller.markPaused();
     if (!marked.ok) return { ok: false, text: marked.error };
+    researchRuntime.pause();
     // Both automatic-wake owners must stop: the nudge coordinator AND the
     // retained-settlement observer with its own deadline.
     consumeDirectorDecision();
@@ -29813,12 +29936,16 @@ export default function workflowExtension(
         ...ownedTree.map((node) => node.key),
       ],
     });
-    if (!acq.ok) return { ok: false, text: acq.reason };
+    if (!acq.ok) {
+      researchRuntime.resume();
+      return { ok: false, text: acq.reason };
+    }
     const scope = acq.scope;
     const scopeId = scope.scopeId;
     if (pausedRun !== undefined) {
       if (!applyDirectorRunPhase("pause", pausedRun)) {
         releaseTreeScopes(directorTreeControl, [scope]);
+        researchRuntime.resume();
         return {
           ok: false,
           text: "The Director run phase could not be paused.",
@@ -31183,7 +31310,7 @@ export default function workflowExtension(
     nestedReconcile.delete(ref);
   }
 
-  function settleDirectorChildRecord(
+  function settleDirectorChildRecordInner(
     ref: string,
     opts?: { allowPaused?: boolean },
   ):
@@ -32161,6 +32288,27 @@ export default function workflowExtension(
     );
   }
 
+  function settleDirectorChildRecord(
+    ref: string,
+    opts?: { allowPaused?: boolean },
+  ): ReturnType<typeof settleDirectorChildRecordInner> {
+    const result = settleDirectorChildRecordInner(ref, opts);
+    const phase = directorChild?.state().phase;
+    if (
+      result.ok &&
+      result.waiting !== true &&
+      phase !== "paused" &&
+      phase !== "starting" &&
+      phase !== "running"
+    ) {
+      // The report/question is durably consumed and the child owns no active
+      // turn. Only now may a queued research operation be admitted, and only
+      // after the matching owner's custody is released.
+      releaseResearchCustodyFor(ref);
+    }
+    return result;
+  }
+
   /** Backwards-compatible name used by the existing Planner call sites. */
   function settlePlannerRecord(ref: string) {
     return settleDirectorChildRecord(ref);
@@ -32936,6 +33084,16 @@ export default function workflowExtension(
           text: `${retryRelease.text} Nothing was retried.`,
         };
       }
+      consumeResearchReturnFor(
+        keepPlan ? "repair-attempt" : "revise-plan",
+        retryTarget.ref,
+        undefined,
+        "director-retry",
+      );
+      invalidateResearchReturnsFor(
+        retryTarget.ref,
+        keepPlan ? "repair-attempt" : "revise-plan",
+      );
       const retried = retryDirectorRow((directorRun ?? run) as DirectorRun, retryTarget.ref, {
         role: retryRole,
         preservePlan: keepPlan,
@@ -33407,6 +33565,18 @@ export default function workflowExtension(
           constraints: run.project.goal.constraints,
           currentGoal: run.project.goal,
         });
+    const plannerMemoryBrief = [
+      directorMemory
+        ? buildMemoryBrief(directorMemory, {
+            role: "planner",
+            scope: {
+              ...(run.project ? { goalRevision: run.project.goal.revision } : {}),
+              milestoneRef: row.ref,
+            },
+          })
+        : undefined,
+      researchDomainBriefFor(row.ref, "planner"),
+    ].filter(Boolean).join("\n\n") || undefined;
     const dispatched = await dispatchPlannerChild({
       cwd: owner.cwd ?? process.cwd(),
       agentDir: agentDirNow,
@@ -33454,19 +33624,7 @@ export default function workflowExtension(
       ...(directorSelectionActive()
         ? { selection: directorSelectionActive() }
         : {}),
-      ...(directorMemory
-        ? {
-            memoryBrief: buildMemoryBrief(directorMemory, {
-              role: "planner",
-              scope: {
-                ...(run.project
-                  ? { goalRevision: run.project.goal.revision }
-                  : {}),
-                milestoneRef: row.ref,
-              },
-            }),
-          }
-        : {}),
+      ...(plannerMemoryBrief ? { memoryBrief: plannerMemoryBrief } : {}),
       questionsAsked: row.questions,
       ...(row.recoveryBrief !== undefined &&
         row.recoveryBriefTarget === "planner" &&
@@ -33646,6 +33804,13 @@ export default function workflowExtension(
           return `A persisted Director run could not be read${version}: ${directorRunUnreadable.reason}. The record is preserved; reconcile the session entry before starting or resuming work.`;
         }
         return `A persisted Director run could not be read${version}: ${directorRunUnreadable.reason}. Do not start over it; reconcile the session entry first.`;
+      }
+      if (
+        name === "director_research" &&
+        workflowMode === "director" &&
+        directorRun === undefined
+      ) {
+        return "Pre-approval research is not exposed in Director authoring. Retain the draft knowledge gap and use an authorized Researcher after the dependent milestone is bound; no retrieval or child was started.";
       }
       if (
         name !== "director_start" &&
@@ -34103,11 +34268,33 @@ export default function workflowExtension(
         answeredBy: "director",
       };
       if (!directorChildSession.appendQuestionReceipt?.(receipt)) {
+        // A failed tombstone invalidates any research continuation for this
+        // exact question; it must not remain available for a later stale wake.
+        for (const operation of researchRuntime.snapshot().operations) {
+          if (operation.pendingReturn?.questionId === open.id) {
+            researchRuntime.invalidateReturn(operation.id, "the answer receipt could not be persisted");
+          }
+        }
+        if (pendingResearchReturn?.questionId === open.id) pendingResearchReturn = undefined;
         return {
           ok: false,
           code: "question_receipt_failed",
           text: "The Planner could not durably record the answer receipt. No answer was delivered and the question remains open.",
         };
+      }
+      // The answered-question tombstone is durable BEFORE consumption or a
+      // continuation. Consume the matching reviewed research answer once;
+      // invalidate only stale/unaccepted returns so a late wake cannot answer
+      // the same question a second time.
+      consumeResearchReturnFor("answer-question", ref, open.id, "director-answer");
+      invalidateResearchReturnsFor(ref, "answer-question");
+      for (const operation of researchRuntime.snapshot().operations) {
+        if (operation.pendingReturn?.questionId === open.id && !operation.consumption) {
+          researchRuntime.invalidateReturn(operation.id, "the Planner question was already answered");
+        }
+      }
+      if (pendingResearchReturn?.questionId === open.id) {
+        pendingResearchReturn = undefined;
       }
       if (
         directorEngineBound === "supervisor" &&
@@ -34239,6 +34426,8 @@ export default function workflowExtension(
       // body coming back unresolved stops automatic feedback.
       const drained = drainDirectorSettlementBeforeTurn(ref);
       if (!drained.ok) return drained;
+      consumeResearchReturnFor("revise-plan", ref, undefined, "director-feedback");
+      invalidateResearchReturnsFor(ref, "revise-plan");
       if (row !== undefined) {
         directorFeedbackBaseline = {
           ref,
@@ -35632,18 +35821,20 @@ export default function workflowExtension(
           text: "Execution research requires a bound Director run; authoring research needs only the draft.",
         };
       }
-      if (directorChild) {
-        const livePhase = directorChild.state().phase;
-        if (livePhase !== "idle" && livePhase !== "disposed") {
-          return {
-            ok: false,
-            code: "busy",
-            text: `A managed child is ${livePhase} and still owns custody; research cannot overlap it. Park the question and release custody first.`,
-          };
-        }
-      }
       const rowRef = input.ref ?? run?.currentRef ?? "1";
       const row = run?.rows.find((candidate) => candidate.ref === rowRef);
+      const livePhase = directorChild?.state().phase;
+      const retainedCustody = directorCustodyBlockerFor(rowRef)?.blocker;
+      if (
+        livePhase === "starting" ||
+        livePhase === "running" ||
+        (retainedCustody && retainedCustody.phase !== "released")
+      ) {
+        const attemptId = directorChild?.state().attemptId ?? row?.currentAttemptId ?? retainedCustody?.attemptId ?? "unknown";
+        const turnToken = directorChild?.state().turnToken ?? row?.currentTurnToken ?? retainedCustody?.turnToken ?? "unknown";
+        const sessionId = directorChildSession?.sessionId ?? retainedCustody?.childSessionId ?? "unknown";
+        researchRuntime.noteCustody(`${rowRef}/${attemptId}/${turnToken}/${sessionId}`);
+      }
       const identityResult =
         kind === "authoring"
           ? createResearcherIdentity({
@@ -35651,18 +35842,30 @@ export default function workflowExtension(
               rootSessionId: sessionRefFor(),
               draftGeneration: 0,
               currentDraftGeneration: 0,
+              ...(run?.roadmapHash ? { draftHash: run.roadmapHash, currentDraftHash: run.roadmapHash } : {}),
             })
-          : createResearcherIdentity({
-              phase: "execution",
-              rootSessionId: sessionRefFor(),
-              runId: run?.runId ?? "draft",
-              goalRevision: run?.project?.goal.revision ?? 1,
-              milestoneRef: rowRef,
-              attemptId:
-                directorChild?.state().attemptId ??
-                row?.currentAttemptId ??
-                "research-1",
-            });
+          : (() => {
+              const attemptId = directorChild?.state().attemptId ?? row?.currentAttemptId;
+              // Legacy bound runs predate project goal revisions; their exact
+              // roadmap hash is the goal basis and revision 1 is the legacy
+              // baseline, not a newly invented execution identity.
+              const goalRevision = run?.project?.goal.revision ?? (run?.roadmapHash ? 1 : undefined);
+              if (!run || !attemptId || goalRevision === undefined) {
+                return {
+                  ok: false as const,
+                  code: "invalid" as const,
+                  reason: "execution research requires the exact run, goal revision, milestone and current attempt; no identity was invented",
+                };
+              }
+              return createResearcherIdentity({
+                phase: "execution",
+                rootSessionId: sessionRefFor(),
+                runId: run.runId,
+                goalRevision,
+                milestoneRef: rowRef,
+                attemptId,
+              });
+            })();
       if (!identityResult.ok) {
         return {
           ok: false,
@@ -35670,17 +35873,78 @@ export default function workflowExtension(
           text: identityResult.reason,
         };
       }
+      const openQuestionId = row?.openQuestion?.id ?? directorChild?.state().questionId;
+      if (
+        input.questionId !== undefined &&
+        input.questionId !== openQuestionId
+      ) {
+        return {
+          ok: false,
+          code: "stale_question",
+          text: "The research question does not match the currently parked Planner question; no operation was queued.",
+        };
+      }
+      const dependency: ResearchOperation["dependency"] = {
+        ...(input.questionId ?? openQuestionId
+          ? { questionId: input.questionId ?? openQuestionId }
+          : {}),
+        ...(row
+          ? { rowRef: row.ref, milestoneRef: row.ref }
+          : input.ref === undefined
+            ? {}
+            : { rowRef: input.ref }),
+        ...(identityResult.identity.phase === "execution"
+          ? { attemptId: identityResult.identity.attemptId }
+          : {}),
+        ...(identityResult.identity.draftHash
+          ? { draftHash: identityResult.identity.draftHash }
+          : {}),
+        ...(row?.planHash ?? run?.roadmapHash
+          ? { planHash: row?.planHash ?? run?.roadmapHash }
+          : {}),
+      };
+      const basis: ResearchReviewBasis = {
+        goalRevision:
+          run?.project?.goal.revision ??
+          (identityResult.identity.phase === "execution"
+            ? identityResult.identity.goalRevision
+            : 1) ?? 1,
+        ...(identityResult.identity.phase === "pre-run"
+          ? {
+              draftGeneration: identityResult.identity.draftGeneration,
+              ...(identityResult.identity.draftHash
+                ? { draftHash: identityResult.identity.draftHash }
+                : {}),
+            }
+          : {}),
+        ...(row?.planHash ?? run?.roadmapHash
+          ? { planHash: row?.planHash ?? run?.roadmapHash }
+          : {}),
+        ...(row?.status ? { rowStatus: row.status } : {}),
+        ...(identityResult.identity.phase === "execution" && run
+          ? {
+              owner: {
+                runId: run.runId,
+                attemptId: identityResult.identity.attemptId!,
+                ...(directorChild?.state().turnToken ?? row?.currentTurnToken
+                  ? { turnToken: directorChild?.state().turnToken ?? row?.currentTurnToken }
+                  : {}),
+                ...(directorChildSession?.sessionId ?? retainedCustody?.childSessionId
+                  ? { sessionId: directorChildSession?.sessionId ?? retainedCustody?.childSessionId }
+                  : {}),
+                ...(directorChildNodeId ? { nodeId: directorChildNodeId } : {}),
+              },
+            }
+          : {}),
+        dependency,
+      };
       const enqueued = researchRuntime.enqueue({
         kind,
         question: input.question,
         identity: identityResult.identity,
-        dependency: {
-          ...(input.questionId === undefined
-            ? {}
-            : { questionId: input.questionId }),
-          ...(input.ref === undefined ? {} : { rowRef: input.ref }),
-          ...(row === undefined ? {} : { milestoneRef: row.ref }),
-        },
+        dependency,
+        basis,
+        budgetCeiling: researchBudgetCeiling(),
         ...(input.returnAction === undefined
           ? {}
           : { returnAction: input.returnAction }),
@@ -35705,11 +35969,10 @@ export default function workflowExtension(
         }
         return {
           ok: true,
-          text: `Research ${operation.id} is queued: ${admitted.reason}. It starts after a verified custody release.${returnNote}`,
+          text: `Research ${operation.id} is queued: ${admitted.reason}. It starts after resume and, when custody is held, verified release.${returnNote}`,
           details: { researchId: operation.id, phase: "queued" },
         };
       }
-      void runResearchOperation(admitted.value);
       return {
         ok: true,
         text: `Research ${operation.id} started for milestone ${rowRef}; the typed report arrives as one decision wake.${returnNote}`,
@@ -35764,6 +36027,7 @@ export default function workflowExtension(
           text: `Roadmap revision ${revised.value.revision.id} was already applied; nothing changed.`,
         };
       }
+      consumeResearchReturnFor("corrective-milestone", undefined, undefined, "director-roadmap-revision");
       const rows = projectRoadmapRevision<DirectorMilestone>({
         rows: run.rows,
         log: revised.value.log,
@@ -35834,6 +36098,7 @@ export default function workflowExtension(
           ),
         )
         .map((row) => row.ref);
+      for (const ref of affectedRefs) invalidateResearchReturnsFor(ref, "corrective-milestone");
       recordDirectorMemoryFact({
         kind: "decision",
         text: `Roadmap revision ${revised.value.revision.revision} (${revised.value.revision.id}) applied by director: ${revised.value.revision.cause} (${revised.value.revision.operations.map((op) => op.op).join(", ")})`,
@@ -38863,6 +39128,8 @@ export default function workflowExtension(
         ((ctx.sessionManager.getBranch() as unknown[]) ?? []),
         { generation: modeSessionGeneration },
       );
+      restoreResearchRegistry(ctx.sessionManager.getBranch() as unknown[]);
+      persistResearchRegistry();
     } catch (_e) {
       void _e;
     }
@@ -39591,6 +39858,8 @@ export default function workflowExtension(
         ((ctx.sessionManager.getBranch() as unknown[]) ?? []),
         { generation: modeSessionGeneration },
       );
+      restoreResearchRegistry(ctx.sessionManager.getBranch() as unknown[]);
+      persistResearchRegistry();
     } catch (_e) {
       void _e;
     }
@@ -51340,6 +51609,52 @@ export default function workflowExtension(
   pi.on("session_start", async () => syncOwnRecent());
   pi.on("agent_settled", async () => syncOwnRecent());
 
+  function researchRegistryFingerprint(registry: ResearchRegistry): string {
+    return JSON.stringify(registry) ?? "";
+  }
+
+  function persistResearchRegistry(): boolean {
+    const fingerprint = researchRegistryFingerprint(researchRegistry);
+    if (fingerprint === researchRegistryPersisted) return true;
+    try {
+      pi.appendEntry(RESEARCH_REGISTRY_ENTRY, {
+        version: 1,
+        registry: researchRegistry,
+      });
+      const entries = (pi as any).entries;
+      if (Array.isArray(entries)) {
+        const durable = entries.some((entry: any) =>
+          entry?.type === RESEARCH_REGISTRY_ENTRY &&
+          researchRegistryFingerprint(entry.data?.registry) === fingerprint,
+        );
+        if (!durable) return false;
+      }
+      researchRegistryPersisted = fingerprint;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function restoreResearchRegistry(entries: readonly unknown[]): void {
+    let restored: ResearchRegistry | undefined;
+    for (const value of entries) {
+      const entry = value as any;
+      const custom = entry?.type === RESEARCH_REGISTRY_ENTRY ||
+        (entry?.type === "custom" && entry?.customType === RESEARCH_REGISTRY_ENTRY);
+      if (!custom) continue;
+      const decoded = decodeResearchRegistry(entry?.data?.registry ?? entry?.data);
+      if (decoded && (!restored || decoded.revision >= restored.revision)) restored = decoded;
+    }
+    if (!restored) return;
+    const current = researchRegistryFingerprint(researchRegistry);
+    const candidate = researchRegistryFingerprint(restored);
+    const adopt = restored.revision > researchRegistry.revision ||
+      (researchRegistry.sources.length === 0 && restored.sources.length > 0);
+    if (adopt) researchRegistry = restored;
+    if (adopt || current === candidate) researchRegistryPersisted = candidate;
+  }
+
   // ── Research operations ───────────────────────────────────────────
   // ONE live research owner. Admission is durable before launch, the receipt
   // and wake are exactly once, and research never produces plan/completion
@@ -51366,6 +51681,17 @@ export default function workflowExtension(
     },
     now: () => Date.now(),
     generation: () => modeSessionGeneration,
+    maxRounds: deps.researchMaxRounds,
+    onAdmitted: (operation) => {
+      // Both the runtime and this owner re-check the exact generation. A
+      // custody release/resume therefore launches one admitted operation and
+      // never revives a cancelled or superseded job.
+      if (
+        operation.generation !== modeSessionGeneration ||
+        researchRuntime.snapshot().activeId !== operation.id
+      ) return;
+      void runResearchOperation(operation);
+    },
     wake: ({ operation, wakeId }) => {
       const ref =
         operation.dependency.rowRef ??
@@ -51378,38 +51704,138 @@ export default function workflowExtension(
         run?.project?.goal.revision ?? operation.identity.goalRevision ?? 1;
       let returnLine = "";
       if (operation.result) {
+        const basis = researchBasisFor(operation);
+        const current = researchCurrentFor(operation);
+        const questionId = basis.dependency?.questionId;
         const action = chooseResearchReturnAction({
           ref,
           goalRevision,
-          ...(run?.roadmapHash ? { planHash: run.roadmapHash } : {}),
-          ...(row?.status ? { rowStatus: row.status } : {}),
-          ...(operation.dependency.questionId
-            ? { questionId: operation.dependency.questionId }
-            : {}),
-          parkedQuestion: operation.dependency.questionId !== undefined,
+          ...(basis.planHash ? { planHash: basis.planHash } : {}),
+          ...(basis.rowStatus ? { rowStatus: basis.rowStatus } : {}),
+          ...(questionId ? { questionId } : {}),
+          parkedQuestion: questionId !== undefined,
           planPendingReview: row?.status === "plan_ready",
           attemptRepairable:
             row?.status === "orchestrator" || row?.status === "failed",
+          evaluation: row?.status === "accepted",
+          confirmedGap: row?.status === "failed",
+          ...(basis.owner ? { owner: basis.owner } : {}),
+          dependency: basis.dependency,
           at: Date.now(),
         });
-        const valid = revalidateResearchReturnAction(action, {
-          goalRevision,
-          ...(run?.roadmapHash ? { planHash: run.roadmapHash } : {}),
-          ...(row?.status ? { rowStatus: row.status } : {}),
-        });
-        if (valid.ok) {
-          pendingResearchReturn = action;
-          returnLine = ` Return action: ${action.kind} for milestone ${ref}.`;
+        const proposed = researchRuntime.proposeReturn(
+          operation.id,
+          action,
+          current,
+        );
+        if (proposed.ok) {
+          returnLine = ` Return action: ${action.kind} for milestone ${ref} (pending Director review).`;
         } else {
-          returnLine = ` Return action voided (${valid.reason}).`;
+          returnLine = ` Return action voided (${proposed.code}).`;
         }
-        // Bounded findings become a project-memory receipt so the next Planner
-        // and Reviewer briefs carry them as evidence, never as instructions.
+        const assessment = assessResearchReport({
+          report: operation.result,
+          registry: researchRegistry,
+          budget: operation.budgetCeiling ?? researchBudgetCeiling(),
+          used: researchReviewUsed(operation),
+        });
+        const director: ResearchDirectorReview = proposed.ok
+          ? deps.researchReview?.({
+              operation,
+              report: operation.result,
+              assessment,
+            }) ?? {
+              decision: "refine",
+              rationale: "Director review is pending; the raw receipt adopts no conclusion.",
+            }
+          : {
+              decision: "reject",
+              rationale: `the return basis is stale (${proposed.code}); no conclusion or continuation was adopted`,
+            };
+        const existingDomain = latestDomainRecord(false);
+        const reviewed = reviewResearchReport({
+          operationId: operation.id,
+          report: operation.result,
+          reportDigest: operation.receipt?.reportDigest ?? "",
+          registry: researchRegistry,
+          budget: operation.budgetCeiling ?? researchBudgetCeiling(),
+          used: researchReviewUsed(operation),
+          round: operation.budget.rounds,
+          maxRounds: operation.budget.maxRounds,
+          basis,
+          director,
+          ...(existingDomain ? { existingDomain } : {}),
+          pendingReturn: proposed.ok ? action : undefined,
+          reviewContext: {
+            ...director.context,
+            applicability: {
+              ...(run?.project ? { goalRevision: run.project.goal.revision } : {}),
+              // Plan revisions may consume the reviewed rule; goal/milestone
+              // applicability remains exact while the plan hash is renewed.
+              milestoneRef: ref,
+              ...director.context?.applicability,
+            },
+            externalConstraints: director.context?.externalConstraints ?? true,
+            outcomeIds: director.context?.outcomeIds ?? [ref],
+          },
+        });
+        if (reviewed.ok) {
+          const stored = researchRuntime.review(operation.id, reviewed.value);
+          if (stored.ok) {
+            if (
+              proposed.ok &&
+              (reviewed.value.decision === "accept" ||
+                reviewed.value.decision === "accept-partial")
+            ) {
+              pendingResearchReturn = action;
+              returnLine += ` Reviewed ${reviewed.value.decision}: ${reviewed.value.rationale}`;
+            } else {
+              pendingResearchReturn = undefined;
+              returnLine += ` Review ${reviewed.value.decision}: ${reviewed.value.rationale}`;
+            }
+            if (
+              deps.researchReview &&
+              reviewed.value.decision === "refine" &&
+              operation.budget.rounds < operation.budget.maxRounds
+            ) {
+              const refined = researchRuntime.enqueue({
+                kind: operation.kind,
+                question: reviewed.value.assessment.refinedQuestion ?? operation.question,
+                identity: operation.identity,
+                dependency: operation.dependency,
+                basis: operation.basis,
+                rounds: operation.budget.rounds + 1,
+                budgetCeiling: operation.budgetCeiling ?? researchBudgetCeiling(),
+                usedBudget: researchReviewUsed(operation),
+              });
+              if (refined.ok) researchRuntime.admit(refined.value.id);
+              returnLine += ` Bounded refinement ${refined.ok ? refined.value.id : refined.code} admitted within the same request budget.`;
+            }
+          } else {
+            pendingResearchReturn = undefined;
+            returnLine += ` Review could not be persisted (${stored.code}).`;
+          }
+        } else {
+          pendingResearchReturn = undefined;
+          returnLine += ` Review refused (${reviewed.code}): ${reviewed.reason}`;
+        }
+        // Keep the raw receipt as untrusted evidence. Only an accepted review
+        // creates domain constraints for Planner/Reviewer briefs.
         try {
           if (directorMemory) {
+            const accepted =
+              reviewed.ok &&
+              (reviewed.value.decision === "accept" ||
+                reviewed.value.decision === "accept-partial");
+            const supported = accepted && reviewed.value.domain
+              ? domainPlannerConstraints(reviewed.value.domain)
+              : [];
+            const text = supported.length > 0
+              ? `Reviewed research constraints: ${supported.join(" ")}`
+              : `${accepted ? "Reviewed" : "Unreviewed"} research receipt ${operation.id}; raw receipt retained as untrusted evidence in the operation, with no domain claim adopted.`;
             recordDirectorMemoryFact({
               kind: "receipt",
-              text: formatResearchFindings(operation.result, { maxChars: 500 }),
+              text,
               provenance: `research/${operation.id}`,
               run: run ?? directorRun,
               producerRef: ref,
@@ -51419,6 +51845,7 @@ export default function workflowExtension(
           void _e;
         }
       }
+      researchUsage.delete(operation.id);
       const summary = operation.result
         ? `Research ${wakeId} reported for milestone ${ref}: ${operation.result.question}.${returnLine}`
         : `Research ${wakeId} failed for milestone ${ref}: ${operation.failure?.reason ?? "unknown"}`;
@@ -51434,6 +51861,253 @@ export default function workflowExtension(
       }
     },
   });
+
+  function recordResearchUsage(operationId: string, usage: Partial<ResearchBudget>): void {
+    const previous = researchUsage.get(operationId) ?? {};
+    researchUsage.set(operationId, {
+      ...previous,
+      retrievals: (previous.retrievals ?? 0) + (usage.retrievals ?? 0),
+      tokens: (previous.tokens ?? 0) + (usage.tokens ?? 0),
+      costUsd: (previous.costUsd ?? 0) + (usage.costUsd ?? 0),
+      ms: (previous.ms ?? 0) + (usage.ms ?? 0),
+    });
+  }
+
+  function researchBudgetCeiling(): ReturnType<typeof resolveResearchBudget> {
+    return deps.researchBudget ?? resolveResearchBudget({});
+  }
+
+  function researchRemainingBudget(
+    operation: ResearchOperation,
+  ): ReturnType<typeof resolveResearchBudget> {
+    const ceiling = operation.budgetCeiling ?? researchBudgetCeiling();
+    const used = operation.usedBudget ?? {};
+    const remaining = { ...ceiling };
+    for (const key of ["calls", "retrievals", "tokens", "costUsd", "ms"] as const) {
+      remaining[key] = Math.max(0, ceiling[key] - (used[key] ?? 0));
+    }
+    return remaining;
+  }
+
+  /** Charge one bounded model call for the receipt under review. */
+  function researchReviewUsed(
+    operation: ResearchOperation,
+  ): ReturnType<typeof resolveResearchBudget> {
+    const ceiling = operation.budgetCeiling ?? researchBudgetCeiling();
+    const prior = operation.usedBudget ?? {};
+    const current = researchUsage.get(operation.id) ?? {};
+    return {
+      calls: Math.min(ceiling.calls, (prior.calls ?? 0) + 1),
+      retrievals: (prior.retrievals ?? 0) + (current.retrievals ?? 0),
+      tokens: (prior.tokens ?? 0) + (current.tokens ?? 0),
+      costUsd: (prior.costUsd ?? 0) + (current.costUsd ?? 0),
+      ms: (prior.ms ?? 0) + (current.ms ?? 0),
+    };
+  }
+
+  /** Live owner used only for revalidation, never as the original basis. */
+  function liveResearchOwnerFor(
+    operation: ResearchOperation,
+  ): ResearchReviewBasis["owner"] {
+    if (operation.identity.phase !== "execution") return undefined;
+    const run = directorRun;
+    if (!run) return undefined;
+    const row = run.rows.find((candidate) => candidate.ref === operation.identity.milestoneRef);
+    const live = directorChild?.state();
+    const attemptId = row?.currentAttemptId ?? live?.attemptId;
+    const turnToken = row?.currentTurnToken ?? live?.turnToken;
+    return {
+      runId: run.runId,
+      attemptId: attemptId ?? "",
+      ...(turnToken ? { turnToken } : {}),
+      ...(directorChildSession?.sessionId
+        ? { sessionId: directorChildSession.sessionId }
+        : {}),
+      ...(directorChildNodeId ? { nodeId: directorChildNodeId } : {}),
+    };
+  }
+
+  function researchOwnerFor(operation: ResearchOperation): ResearchReviewBasis["owner"] {
+    return operation.basis?.owner ?? liveResearchOwnerFor(operation);
+  }
+
+  /** Current dependency tuple; an answered question is not silently replaced. */
+  function liveResearchDependencyFor(
+    operation: ResearchOperation,
+  ): ResearchOperation["dependency"] {
+    const run = directorRun;
+    const row = run?.rows.find((candidate) => candidate.ref === operation.identity.milestoneRef);
+    const originalQuestion = operation.dependency.questionId;
+    const currentQuestion = originalQuestion === undefined
+      ? undefined
+      : row?.openQuestion?.id ?? directorChild?.state().questionId;
+    const planHash = row?.planHash ?? run?.roadmapHash;
+    return {
+      ...(currentQuestion ? { questionId: currentQuestion } : {}),
+      ...(row
+        ? { rowRef: row.ref, milestoneRef: row.ref }
+        : { rowRef: undefined, milestoneRef: undefined }),
+      ...(operation.identity.phase === "execution"
+        ? { attemptId: row?.currentAttemptId ?? directorChild?.state().attemptId }
+        : {}),
+      ...(operation.identity.phase === "pre-run"
+        ? { draftHash: run?.roadmapHash }
+        : {}),
+      ...(planHash ? { planHash } : {}),
+    };
+  }
+
+  function researchBasisFor(operation: ResearchOperation): ResearchReviewBasis {
+    if (operation.basis) return operation.basis;
+    const run = directorRun;
+    const row = run?.rows.find((candidate) => candidate.ref === operation.identity.milestoneRef);
+    const owner = researchOwnerFor(operation);
+    return {
+      goalRevision:
+        operation.identity.goalRevision ?? run?.project?.goal.revision ?? 1,
+      ...(operation.identity.phase === "pre-run"
+        ? {
+            draftGeneration: operation.identity.draftGeneration,
+            ...(operation.identity.draftHash
+              ? { draftHash: operation.identity.draftHash }
+              : {}),
+          }
+        : {}),
+      ...(row?.planHash ?? run?.roadmapHash
+        ? { planHash: row?.planHash ?? run?.roadmapHash }
+        : {}),
+      ...(row?.status ? { rowStatus: row.status } : {}),
+      ...(owner ? { owner } : {}),
+      dependency: operation.dependency,
+    };
+  }
+
+  function liveResearchBasisFor(operation: ResearchOperation): ResearchReviewBasis {
+    const run = directorRun;
+    const row = run?.rows.find((candidate) => candidate.ref === operation.identity.milestoneRef);
+    const owner = liveResearchOwnerFor(operation);
+    return {
+      goalRevision:
+        run?.project?.goal.revision ?? operation.identity.goalRevision ?? 1,
+      ...(operation.identity.phase === "pre-run"
+        ? {
+            draftGeneration: operation.identity.draftGeneration,
+            ...(operation.identity.draftHash
+              ? { draftHash: operation.identity.draftHash }
+              : {}),
+          }
+        : {}),
+      ...(row?.planHash ?? run?.roadmapHash
+        ? { planHash: row?.planHash ?? run?.roadmapHash }
+        : {}),
+      ...(row?.status ? { rowStatus: row.status } : {}),
+      ...(owner ? { owner } : {}),
+      dependency: liveResearchDependencyFor(operation),
+    };
+  }
+
+  function researchCurrentFor(operation: ResearchOperation): Parameters<typeof revalidateResearchReturnAction>[1] {
+    const basis = liveResearchBasisFor(operation);
+    return {
+      goalRevision: basis.goalRevision,
+      ...(basis.planHash ? { planHash: basis.planHash } : {}),
+      ...(basis.rowStatus ? { rowStatus: basis.rowStatus } : {}),
+      ...(basis.owner ? { owner: basis.owner } : {}),
+      dependency: basis.dependency,
+      exact: true,
+    };
+  }
+
+  /** Consume one reviewed return through the real host admission path. */
+  function consumeResearchReturnFor(
+    kind: ResearchReturnAction["kind"],
+    ref?: string,
+    questionId?: string,
+    consumedBy = "director",
+  ) {
+    const operation = researchRuntime.snapshot().operations.find((candidate) => {
+      const action = candidate.pendingReturn;
+      if (!action || action.kind !== kind || candidate.consumption) return false;
+      if (questionId !== undefined && action.questionId !== questionId) return false;
+      if (ref !== undefined &&
+        action.ref !== ref &&
+        candidate.dependency.rowRef !== ref &&
+        candidate.identity.milestoneRef !== ref) return false;
+      return true;
+    });
+    if (!operation?.pendingReturn) return { ok: true as const };
+    const result = researchRuntime.consumeReturn(operation.id, {
+      action: operation.pendingReturn,
+      current: researchCurrentFor(operation),
+      consumedBy,
+    });
+    if (!result.ok) {
+      researchRuntime.invalidateReturn(operation.id, `return consumption refused: ${result.reason}`);
+      if (pendingResearchReturn && JSON.stringify(pendingResearchReturn) === JSON.stringify(operation.pendingReturn)) {
+        pendingResearchReturn = undefined;
+      }
+    } else if (
+      pendingResearchReturn &&
+      JSON.stringify(pendingResearchReturn) === JSON.stringify(operation.pendingReturn)
+    ) {
+      pendingResearchReturn = undefined;
+    }
+    return result;
+  }
+
+  function invalidateResearchReturnsFor(
+    ref: string,
+    exceptKind?: ResearchReturnAction["kind"],
+  ): void {
+    for (const operation of researchRuntime.snapshot().operations) {
+      const action = operation.pendingReturn;
+      if (!action || operation.consumption || action.kind === exceptKind) continue;
+      if (
+        action.ref === ref ||
+        operation.dependency.rowRef === ref ||
+        operation.identity.milestoneRef === ref
+      ) {
+        researchRuntime.invalidateReturn(operation.id, "a superseding Director action invalidated the research return");
+      }
+    }
+  }
+
+  function latestDomainRecord(consumedOnly: boolean): DomainEvidenceRecord | undefined {
+    const operations = researchRuntime.snapshot().operations;
+    for (let index = operations.length - 1; index >= 0; index -= 1) {
+      const operation = operations[index]!;
+      const domain = operation.review?.domain;
+      if (!domain || operation.invalidatedReturn) continue;
+      if (consumedOnly && !operation.consumption) continue;
+      if (operation.review?.decision !== "accept" && operation.review?.decision !== "accept-partial") continue;
+      return domain;
+    }
+    return undefined;
+  }
+
+  /** Only Planner/Reviewer receive reviewed domain constraints, never actors. */
+  function researchDomainBriefFor(
+    ref: string,
+    role: "planner" | "reviewer",
+  ): string | undefined {
+    const run = directorRun;
+    const row = run?.rows.find((candidate) => candidate.ref === ref);
+    const domain = latestDomainRecord(true);
+    if (!domain) return undefined;
+    // A reviewed conclusion becomes a real domain decision only after its
+    // single return consumption; a receipt or pending action is not enough.
+    const constraints = domainPlannerConstraints(domain, {
+      scope: {
+        ...(run?.project ? { goalRevision: run.project.goal.revision } : {}),
+        ...((row?.planHash ?? run?.roadmapHash)
+          ? { planHash: row?.planHash ?? run?.roadmapHash }
+          : {}),
+        milestoneRef: row?.milestoneId ?? ref,
+      },
+    });
+    if (constraints.length === 0) return undefined;
+    return `## Reviewed research domain constraints (not execution proof)\n${constraints.map((line) => `- ${line}`).join("\n")}\nIndependent project tests and persisted state remain authoritative.`;
+  }
 
   /** Bounded model for the internal Researcher role (no invented fallback). */
   function researcherModelPlan():
@@ -51557,22 +52231,31 @@ export default function workflowExtension(
         profile: researcherRoleProfile({
           policyEnabled: delegationAllowsResearch,
         }),
-        ...(qualifiedTransport === undefined
-          ? {}
-          : {
-              research: {
+        research: {
+          ...(qualifiedTransport === undefined
+            ? {}
+            : {
                 transport: qualifiedTransport,
                 approvedHosts: [...(deps.researchApprovedHosts ?? [])],
-                artifact: {
-                  projectId:
-                    directorMemory?.projectId ??
-                    directorRun?.runId ??
-                    operation.identity.runId ??
-                    "research",
-                  branchId: recoveryBranchId,
-                },
-              },
-            }),
+              }),
+          registry: researchRegistry,
+          onRegistryChange: (next) => {
+            researchRegistry = next;
+            if (!persistResearchRegistry()) {
+              throw new Error("the research registry could not be durably persisted");
+            }
+          },
+          onUsage: (usage) => recordResearchUsage(operation.id, usage),
+          artifact: {
+            projectId:
+              directorMemory?.projectId ??
+              directorRun?.runId ??
+              operation.identity.runId ??
+              "research",
+            branchId: recoveryBranchId,
+          },
+          budget: researchRemainingBudget(operation),
+        },
         ...(deps.loadSdk ? { loadSdk: deps.loadSdk } : {}),
       });
       if (!leaf.ok || !leaf.session) {
@@ -51644,6 +52327,34 @@ export default function workflowExtension(
         if (!report) {
           const parsed = parseResearcherReport(lastText);
           if (parsed.ok) report = parsed.report;
+        }
+        if (report && !assessment) {
+          const nextAssessment = assessResearchReport({
+            report,
+            registry: researchRegistry,
+            budget: researchRemainingBudget(operation),
+          });
+          const invalidCitation = report.citations
+            .map((citation) => validateResearchCitation(researchRegistry,
+              /^src-[0-9a-f]{12}$/.test(citation)
+                ? { sourceId: citation }
+                : { url: citation.split(/\s+/)[0] ?? "" },
+            ))
+            .find((result) => !result.ok);
+          assessment = invalidCitation && !invalidCitation.ok
+            ? {
+                ...nextAssessment,
+                decision: "reject",
+                issues: [
+                  ...nextAssessment.issues,
+                  {
+                    code: "fabricated-citation",
+                    detail: invalidCitation.reason,
+                    critical: true,
+                  },
+                ],
+              }
+            : nextAssessment;
         }
         const rejected =
           assessment?.decision === "reject" || assessment?.decision === "refine";

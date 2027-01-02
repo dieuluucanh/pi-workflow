@@ -60,6 +60,8 @@
     "research-runtime.ts",
     "research-quality.ts",
     "research-return.ts",
+    "research-domain.ts",
+    "research-review.ts",
     "project-evaluation.ts",
     "product-evidence.ts",
     "director-session-templates.ts",

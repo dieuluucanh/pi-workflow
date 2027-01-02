@@ -1032,12 +1032,27 @@ export function wrapAgentSession(
     appendQuestionReceipt(receipt: WorkflowQuestion) {
       if (disposed) return false;
       const manager = sessionManager as
-        | { appendCustomEntry?: (customType: string, data?: unknown) => unknown }
+        | {
+            appendCustomEntry?: (customType: string, data?: unknown) => unknown;
+            getBranch?: () => Array<Record<string, unknown>>;
+          }
         | undefined;
       if (!manager || typeof manager.appendCustomEntry !== "function") return false;
       try {
-        manager.appendCustomEntry(WORKFLOW_QUESTION_ENTRY, receipt);
-        return true;
+        const appended = manager.appendCustomEntry(WORKFLOW_QUESTION_ENTRY, receipt);
+        // A missing acknowledgement is not proof of a durable tombstone.
+        // Read back the exact answered id/timestamp when the SDK exposes its
+        // branch; otherwise require a non-empty append acknowledgement.
+        if (typeof manager.getBranch === "function") {
+          return manager.getBranch().some((entry) => {
+            const data = entry?.data as { id?: unknown; status?: unknown; answeredAt?: unknown } | undefined;
+            return entry?.customType === WORKFLOW_QUESTION_ENTRY &&
+              data?.id === receipt.id &&
+              data?.status === "answered" &&
+              data?.answeredAt === receipt.answeredAt;
+          });
+        }
+        return appended !== undefined && appended !== null && appended !== false;
       } catch {
         return false;
       }

@@ -174,6 +174,28 @@ export function assessResearchReport(input: {
       });
     }
   }
+  // Evidence attached to an individual finding is provenance too. Checking
+  // only the report-level Citations section would let a fabricated source
+  // slide through when a caller disables domain ingestion.
+  for (const finding of report.findings) {
+    for (const evidence of finding.evidence) {
+      const value = String(evidence ?? "").trim();
+      const target = /^src-[0-9a-f]{12}(?:\s|$)/.test(value)
+        ? { sourceId: value.split(/\s+/)[0] }
+        : /^https?:\/\//i.test(value)
+          ? { url: value.split(/\s+/)[0] }
+          : undefined;
+      if (!target) continue;
+      const validated = validateResearchCitation(input.registry, target);
+      if (!validated.ok) {
+        issues.push({
+          code: validated.code === "forged" ? "forged-citation" : "fabricated-citation",
+          detail: `${finding.claim}: ${validated.reason}`,
+          critical: true,
+        });
+      }
+    }
+  }
   for (const finding of report.findings) {
     if (finding.evidence.length === 0) {
       issues.push({

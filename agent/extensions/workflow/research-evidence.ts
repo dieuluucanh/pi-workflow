@@ -172,6 +172,8 @@ export interface ResearchSourceRecord {
   /** Where inside the source the excerpt comes from. */
   locator?: string;
   contentDigest: string;
+  /** Digest of the bounded excerpt, so ledger restore detects excerpt edits. */
+  excerptDigest: string;
   /** Short allowed excerpt (never the full document). */
   excerpt: string;
 }
@@ -290,6 +292,7 @@ export function recordResearchSource(
       ? {}
       : { locator: bounded(observation.locator, 200) }),
     contentDigest,
+    excerptDigest: sha256(excerpt),
     excerpt,
   };
   return {
@@ -397,6 +400,105 @@ export function validateResearchCitation(
     return { ok: true, source: exact };
   }
   return { ok: true, source: matches[matches.length - 1]! };
+}
+
+export const RESEARCH_REGISTRY_ENTRY = "workflow-research-registry" as const;
+
+/**
+ * Decode a registry restored from the host session ledger. Source ids and
+ * content digests are recomputed, so a edited excerpt or provenance field
+ * cannot be replayed as an observed retrieval.
+ */
+export function decodeResearchRegistry(value: unknown): ResearchRegistry | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  if (
+    raw.version !== RESEARCH_REGISTRY_VERSION ||
+    typeof raw.projectId !== "string" ||
+    !raw.projectId.trim() ||
+    !Number.isSafeInteger(raw.revision) ||
+    (raw.revision as number) < 0 ||
+    !Array.isArray(raw.sources) ||
+    raw.sources.length > MAX_SOURCES ||
+    !Array.isArray(raw.references) ||
+    !Number.isFinite(raw.updatedAt)
+  ) return undefined;
+  const sources: ResearchSourceRecord[] = [];
+  for (const candidate of raw.sources) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return undefined;
+    const source = candidate as Record<string, unknown>;
+    if (
+      source.kind !== "source" ||
+      typeof source.sourceId !== "string" ||
+      typeof source.title !== "string" ||
+      typeof source.url !== "string" ||
+      typeof source.host !== "string" ||
+      !Number.isFinite(source.retrievedAt) ||
+      typeof source.contentDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(source.contentDigest) ||
+      typeof source.excerptDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(source.excerptDigest) ||
+      typeof source.excerpt !== "string" ||
+      source.excerpt.length > MAX_EXCERPT ||
+      (source.version !== undefined && typeof source.version !== "string") ||
+      (source.locator !== undefined && typeof source.locator !== "string") ||
+      (source.observedUrl !== undefined && typeof source.observedUrl !== "string")
+    ) return undefined;
+    let url: string;
+    try { url = canonicalResearchUrl(source.url); } catch { return undefined; }
+    if (
+      url !== source.url ||
+      source.host !== new URL(url).hostname ||
+      source.sourceId !== `src-${sha256(`${url}\0${source.contentDigest}`).slice(0, 12)}` ||
+      source.excerptDigest !== sha256(source.excerpt) ||
+      SECRET_LIKE.test(JSON.stringify(source))
+    ) return undefined;
+    sources.push({
+      kind: "source",
+      sourceId: source.sourceId,
+      title: bounded(source.title, MAX_TITLE),
+      url,
+      ...(source.observedUrl === undefined ? {} : { observedUrl: bounded(source.observedUrl, 1_000) }),
+      host: source.host,
+      retrievedAt: source.retrievedAt as number,
+      ...(source.version === undefined ? {} : { version: bounded(source.version, 100) }),
+      ...(source.locator === undefined ? {} : { locator: bounded(source.locator, 200) }),
+      contentDigest: source.contentDigest,
+      excerptDigest: source.excerptDigest,
+      excerpt: bounded(source.excerpt, MAX_EXCERPT),
+    });
+  }
+  const references: ResearchReferenceRecord[] = [];
+  for (const candidate of raw.references) {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return undefined;
+    const reference = candidate as Record<string, unknown>;
+    if (
+      !["inference", "negative", "inaccessible"].includes(String(reference.kind)) ||
+      typeof reference.referenceId !== "string" ||
+      typeof reference.text !== "string" ||
+      reference.text.length > MAX_TEXT ||
+      !Number.isFinite(reference.at) ||
+      (reference.url !== undefined && typeof reference.url !== "string") ||
+      (reference.reason !== undefined && typeof reference.reason !== "string") ||
+      SECRET_LIKE.test(JSON.stringify(reference))
+    ) return undefined;
+    references.push({
+      kind: reference.kind as ResearchReferenceRecord["kind"],
+      referenceId: bounded(reference.referenceId, 100),
+      text: bounded(reference.text, MAX_TEXT),
+      at: reference.at as number,
+      ...(reference.url === undefined ? {} : { url: bounded(reference.url, 1_000) }),
+      ...(reference.reason === undefined ? {} : { reason: bounded(reference.reason, 200) }),
+    });
+  }
+  return {
+    version: RESEARCH_REGISTRY_VERSION,
+    projectId: bounded(raw.projectId, 200),
+    revision: raw.revision as number,
+    sources,
+    references,
+    updatedAt: raw.updatedAt as number,
+  };
 }
 
 // ── Immutable artifacts ───────────────────────────────────────────

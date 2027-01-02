@@ -31,6 +31,7 @@ import {
   researchArtifactRoot,
   type ResearchRegistry,
 } from "./research-evidence.ts";
+import { RESEARCH_BUDGET_CEILINGS, type ResearchBudget } from "./research-quality.ts";
 
 const MODEL = { provider: "p", id: "m", thinking: "high" };
 
@@ -394,5 +395,42 @@ test("research: a fabricated citation refuses the report; a real one is stored",
   const files = fs.readdirSync(path.join(root, "b"));
   assert.equal(files.length, 1, "the report artifact was stored outside the repository");
   assert.equal(path.join(root, "b").startsWith(agentDir), true);
+});
+
+test("research: retrieval budget is checked before every fetch", async () => {
+  let fetches = 0;
+  const usage: Array<Record<string, unknown>> = [];
+  const { sdk, captured } = makeSdk();
+  const result = await createResearcherLeaf(
+    leafInput({
+      profile: researcherRoleProfile({ policyEnabled: true }),
+      loadSdk: async () => sdk,
+      research: {
+        approvedHosts: ["docs.example.com"],
+        budget: { ...RESEARCH_BUDGET_CEILINGS.quick, calls: 1, retrievals: 1 },
+        onUsage: (delta: Partial<ResearchBudget>) => usage.push(delta),
+        transport: {
+          id: "fixture",
+          tools: ["fetch"],
+          async fetch(input: { url: string }) {
+            fetches += 1;
+            return { url: input.url, body: "synthetic source" };
+          },
+        },
+      },
+    }),
+  );
+  assert.equal(result.ok, true, result.error);
+  const fetchTool = (captured.sessionOptions?.customTools as any[]).find(
+    (tool) => tool.name === "research_fetch",
+  );
+  const first = await fetchTool.execute("budget-1", { url: "https://docs.example.com/one" });
+  assert.equal(first.isError, undefined);
+  const second = await fetchTool.execute("budget-2", { url: "https://docs.example.com/two" });
+  assert.equal(second.isError, true);
+  assert.match(second.content[0].text, /budget is exhausted/);
+  assert.equal(fetches, 1);
+  assert.equal(usage.length, 1);
+  assert.equal(usage[0]!.retrievals, 1);
 });
 

@@ -15,6 +15,7 @@ import {
   assessResearchDestination,
   canonicalResearchUrl,
   createResearchRegistry,
+  decodeResearchRegistry,
   pruneResearchArtifacts,
   readResearchArtifact,
   recordResearchReference,
@@ -308,6 +309,29 @@ test("artifacts: tampering, secrets and interrupted writes are refused", () => {
   assert.equal((interrupted as any).code, "write-failed");
   const after = fs.readdirSync(dir).filter((name) => !name.startsWith(".tmp-")).length;
   assert.equal(after, before, "an interrupted write leaves no artifact");
+});
+
+test("registry: session restore recomputes provenance and rejects tampering", () => {
+  const { registry, sourceId } = registryWithSource();
+  const restored = decodeResearchRegistry(registry);
+  assert.ok(restored);
+  assert.equal(restored.sources[0]?.sourceId, sourceId);
+  assert.equal(restored.revision, registry.revision);
+  const tampered = {
+    ...registry,
+    sources: [{ ...registry.sources[0]!, excerpt: "forged excerpt" }],
+  };
+  assert.equal(decodeResearchRegistry(tampered), undefined);
+  const forged = {
+    ...registry,
+    sources: [{ ...registry.sources[0]!, sourceId: "src-000000000000" }],
+  };
+  assert.equal(decodeResearchRegistry(forged), undefined);
+  const digestForged = {
+    ...registry,
+    sources: [{ ...registry.sources[0]!, contentDigest: "f".repeat(64) }],
+  };
+  assert.equal(decodeResearchRegistry(digestForged), undefined);
 });
 
 test("artifacts: pruning keeps the newest bounded set", () => {

@@ -88,6 +88,8 @@ export interface ResearcherRequestIdentity {
   phase: "pre-run" | "execution";
   rootSessionId: string;
   draftGeneration?: number;
+  /** Exact draft bytes when available; a generation alone is not a hash. */
+  draftHash?: string;
   runId?: string;
   goalRevision?: number;
   milestoneRef?: string;
@@ -105,7 +107,9 @@ export function createResearcherIdentity(input: {
   phase: "pre-run" | "execution";
   rootSessionId?: string;
   draftGeneration?: number;
+  draftHash?: string;
   currentDraftGeneration?: number;
+  currentDraftHash?: string;
   runId?: string;
   goalRevision?: number;
   milestoneRef?: string;
@@ -141,9 +145,25 @@ export function createResearcherIdentity(input: {
         reason: `the request belongs to draft generation ${draftGeneration}, current is ${input.currentDraftGeneration}`,
       };
     }
+    if (
+      input.currentDraftHash !== undefined &&
+      input.draftHash !== input.currentDraftHash
+    ) {
+      return {
+        ok: false,
+        code: "stale",
+        reason: "the request belongs to different draft bytes",
+      };
+    }
     return {
       ok: true,
-      identity: { phase: "pre-run", rootSessionId, draftGeneration, createdAt: at },
+      identity: {
+        phase: "pre-run",
+        rootSessionId,
+        draftGeneration,
+        ...(input.draftHash === undefined ? {} : { draftHash: input.draftHash }),
+        createdAt: at,
+      },
     };
   }
   for (const [field, value] of [
@@ -379,6 +399,10 @@ export interface ResearcherLeafInput {
     transport?: ResearchTransport;
     approvedHosts?: readonly string[];
     registry?: ResearchRegistry;
+    /** Observe versioned source additions without exposing raw retrieval. */
+    onRegistryChange?: (registry: ResearchRegistry) => void;
+    /** Report bounded retrieval usage to the durable operation ledger. */
+    onUsage?: (usage: Partial<ResearchBudget>) => void;
     /** Persist the report as an immutable artifact under the agent data root. */
     artifact?: { projectId: string; branchId: string };
     /** Hard research budget (a tier ceiling; inherited limits already applied). */
@@ -542,7 +566,7 @@ export async function createResearcherLeaf(
       const assessment = assessResearchReport({
         report: parsed.report,
         registry,
-        budget: researchBudget,
+        budget: remainingResearchBudget(),
       });
       if (assessment.decision === "reject") {
         return {
@@ -597,6 +621,13 @@ export async function createResearcherLeaf(
   const approvedHosts = input.research?.approvedHosts ?? [];
   const researchBudget =
     input.research?.budget ?? resolveResearchBudget({});
+  const usedResearchBudget = { calls: 0, retrievals: 0, ms: 0 };
+  const remainingResearchBudget = (): ResearchBudget => ({
+    ...researchBudget,
+    calls: Math.max(0, researchBudget.calls - usedResearchBudget.calls),
+    retrievals: Math.max(0, researchBudget.retrievals - usedResearchBudget.retrievals),
+    ms: Math.max(0, researchBudget.ms - usedResearchBudget.ms),
+  });
   const researchFetchTool = capabilities.available
     ? {
         name: "research_fetch",
@@ -643,10 +674,30 @@ export async function createResearcherLeaf(
               ],
             };
           }
-          const fetched = await transport.fetch({
-            url: first.canonicalUrl,
-            ...(safeQuery === undefined ? {} : { query: safeQuery }),
-          });
+          if (
+            usedResearchBudget.calls >= researchBudget.calls ||
+            usedResearchBudget.retrievals >= researchBudget.retrievals ||
+            usedResearchBudget.ms >= researchBudget.ms
+          ) {
+            return {
+              isError: true,
+              content: [{ type: "text", text: "research_fetch refused: the bounded research budget is exhausted" }],
+            };
+          }
+          const started = Date.now();
+          let fetched: Awaited<ReturnType<ResearchTransport["fetch"]>>;
+          try {
+            fetched = await transport.fetch({
+              url: first.canonicalUrl,
+              ...(safeQuery === undefined ? {} : { query: safeQuery }),
+            });
+          } finally {
+            const elapsed = Math.max(0, Date.now() - started);
+            usedResearchBudget.calls += 1;
+            usedResearchBudget.retrievals += 1;
+            usedResearchBudget.ms += elapsed;
+            input.research?.onUsage?.({ retrievals: 1, ms: elapsed });
+          }
           if ("error" in fetched) {
             return {
               isError: true,
@@ -691,6 +742,7 @@ export async function createResearcherLeaf(
             };
           }
           registry = recorded.registry;
+          input.research?.onRegistryChange?.(registry);
           return {
             content: [
               {

@@ -225,3 +225,34 @@ test("director: partial coverage needs a rationale and critical unknowns stay op
   assert.equal(rejected.decision, "reject");
 });
 
+test("assessment: finding-level fabricated citations cannot bypass review", () => {
+  const assessed = assessResearchReport({
+    report: report({
+      citations: [],
+      findings: [{
+        claim: "a confident claim with a fabricated source",
+        evidence: ["src-000000000000"],
+        confidence: "high",
+      }],
+    }),
+    registry: registry().registry,
+    budget: STANDARD,
+  });
+  assert.ok(assessed.issues.some((issue) => issue.code === "fabricated-citation"));
+  assert.equal(assessed.decision, "refine");
+  const exhausted = assessResearchReport({
+    report: report({
+      citations: [],
+      findings: [{
+        claim: "a confident claim with a fabricated source",
+        evidence: ["src-000000000000"],
+        confidence: "high",
+      }],
+    }),
+    registry: registry().registry,
+    budget: STANDARD,
+    used: { calls: STANDARD.calls },
+  });
+  assert.equal(exhausted.decision, "reject");
+});
+

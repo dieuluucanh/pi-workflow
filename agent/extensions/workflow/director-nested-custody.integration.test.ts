@@ -49,6 +49,10 @@ import {
   milestoneIdentity,
 } from "./director-project.ts";
 import { createRoadmapLog } from "./director-roadmap.ts";
+import {
+  createResearchRegistry,
+  recordResearchSource,
+} from "./research-evidence.ts";
 
 // ── Controllable multi-session SDK double ─────────────────────────────
 
@@ -7089,6 +7093,873 @@ test("a root profile switch reaches an active nested Builder and waiting Orchest
     }
   } finally {
     releaseBuilder?.();
+    fixture.cleanup();
+  }
+});
+
+const hostResearchReport = {
+  question: "When is a receipt complete?",
+  findings: [{ claim: "a partial receipt leaves the order open", evidence: ["docs:12"], confidence: "high" }],
+  alternatives: [],
+  uncertainties: [],
+  citations: [],
+};
+
+test("research host: a reviewed receipt persists review without execution authority", async () => {
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: async () => ({ ok: true, report: hostResearchReport }),
+        researchReview: () => ({ decision: "accept", rationale: "reviewed synthetic source" }),
+      },
+    });
+    const requested = await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      ref: "1",
+    });
+    assert.equal(requested.details.code, undefined, requested.text);
+    await ticks();
+    const operations = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation);
+    const settled = operations.at(-1);
+    assert.ok(settled, "the real owner persisted the report receipt");
+    assert.equal(settled.phase, "reported");
+    assert.equal(settled.review.decision, "accept");
+    assert.equal(settled.review.reviewer, "director");
+    assert.ok(settled.pendingReturn, "the return remains pending until its own admission");
+    assert.equal(settled.consumption, undefined, "receipt review is not consumption");
+    const row = (rootWorkflowState(fixture).directorRun as any).rows[0];
+    assert.equal(row.status, "plan_ready");
+    assert.equal(row.nativeReceipt, undefined, "research cannot create a native receipt");
+    const wakes = fixture.pi.sent.filter((entry: any) => entry.content?.customType === "workflow-director-decision");
+    assert.equal(wakes.length, 1);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research host: unavailable model and disabled authority are capability results", async () => {
+  for (const mode of ["model", "authority"] as const) {
+    let launches = 0;
+    const fixture = writeDirectorRootFixture({ script: async () => {} });
+    try {
+      await bootRoot(fixture, {
+        schedule: () => ({ cancel() {} }),
+        deps: mode === "authority"
+          ? {
+              researchPolicyAuthorized: false,
+              researchLauncher: async () => {
+                launches += 1;
+                return { ok: false as const, kind: "model", error: "no researcher model is configured" };
+              },
+            }
+          : {},
+      });
+      await callTool(fixture, "director_research", { question: "external rule?", ref: "1" });
+      await ticks();
+      const operation = fixture.pi.entries
+        .filter((entry) => entry.type === "workflow-research-operation")
+        .map((entry) => (entry.data as any).operation)
+        .at(-1);
+      assert.equal(operation.phase, "failed");
+      assert.equal(operation.failure.kind, mode);
+      assert.equal(launches, 0);
+      assert.equal(fixture.hosted.children.length, 0, "no researcher or fallback child was created");
+      assert.equal(operation.review, undefined, "a capability failure is not a reviewed conclusion");
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("research host: queued custody launches once after the Planner settlement", async () => {
+  let releasePlanner!: () => void;
+  const plannerHold = new Promise<void>((resolve) => { releasePlanner = resolve; });
+  let launches = 0;
+  const fixture = writeDirectorRootFixture({
+    row: {
+      status: "pending",
+      plannerAttempts: 0,
+      attempts: [],
+      currentAttemptId: undefined,
+      currentTurnToken: undefined,
+      planPath: undefined,
+      planHash: undefined,
+      planHashBody: undefined,
+      reviewVerdict: undefined,
+    },
+    script: async (child) => {
+      if (childRole(child) === "planner") await plannerHold;
+    },
+  });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: async () => {
+          launches += 1;
+          return { ok: true, report: hostResearchReport };
+        },
+      },
+    });
+    const dispatched = await callTool(fixture, "director_dispatch");
+    assert.equal(dispatched.details.code, undefined, dispatched.text);
+    const deadline = Date.now() + 3_000;
+    while (fixture.hosted.children.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const planner = fixture.hosted.children[0];
+    assert.ok(planner, "the real Planner owns the active turn");
+    const queued = await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      ref: "1",
+    });
+    assert.match(queued.text, /queued/i, queued.text);
+    assert.equal(launches, 0, "custody prevents launch");
+    appendPlannerPlanReport(planner, { planPath: fixture.planPath });
+    releasePlanner();
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    assert.equal(launches, 1, "the verified Planner settlement releases exactly one queued operation");
+  } finally {
+    releasePlanner?.();
+    fixture.cleanup();
+  }
+});
+
+test("research host: pre-approval authoring has no research path or child", async () => {
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    const branch = fixture.ctx.sessionManager.getBranch() as Array<{
+      data: Record<string, unknown>;
+    }>;
+    branch[0]!.data.directorRun = null;
+    branch[0]!.data.directorIntent = true;
+    let launches = 0;
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: async () => {
+          launches += 1;
+          return { ok: true as const, report: hostResearchReport };
+        },
+      },
+    });
+    assert.equal(fixture.pi.getActiveTools().includes("director_research"), false);
+    const result = await callTool(fixture, "director_research", {
+      kind: "authoring",
+      question: "external rule?",
+    });
+    assert.match(result.text, /Pre-approval research is not exposed/);
+    assert.equal(launches, 0);
+    assert.equal(
+      fixture.pi.entries.filter((entry) => entry.type === "workflow-research-operation").length,
+      0,
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research host: bound authoring research keeps the exact draft basis", async () => {
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: async () => ({ ok: true as const, report: hostResearchReport }),
+        researchReview: () => ({ decision: "accept" as const, rationale: "reviewed draft source" }),
+      },
+    });
+    const requested = await callTool(fixture, "director_research", {
+      kind: "authoring",
+      question: "Which receipt rule applies to this draft?",
+      ref: "1",
+    });
+    assert.equal(requested.details.code, undefined, requested.text);
+    await ticks();
+    const operation = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation)
+      .at(-1);
+    assert.equal(operation.identity.phase, "pre-run");
+    assert.equal(operation.identity.draftGeneration, 0);
+    assert.equal(operation.identity.draftHash, fixture.run.roadmapHash);
+    assert.equal(operation.identity.runId, undefined);
+    assert.equal(operation.identity.attemptId, undefined);
+    const row = (rootWorkflowState(fixture).directorRun as any).rows[0];
+    assert.equal(row.nativeReceipt, undefined);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research host: one bounded refinement reuses the request budget", async () => {
+  let launches = 0;
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchMaxRounds: 1,
+        researchLauncher: async () => {
+          launches += 1;
+          return { ok: true as const, report: hostResearchReport };
+        },
+        researchReview: () => launches === 1
+          ? { decision: "refine" as const, rationale: "check the source once more" }
+          : { decision: "accept" as const, rationale: "refined source accepted" },
+      },
+    });
+    await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      ref: "1",
+    });
+    await ticks();
+    await ticks();
+    assert.equal(launches, 2);
+    const operations = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation);
+    const first = operations.filter((operation) => operation.id === "research-1").at(-1);
+    const second = operations.filter((operation) => operation.id === "research-2").at(-1);
+    assert.equal(first.review.decision, "refine");
+    assert.equal(first.pendingReturn, undefined);
+    assert.equal(second.review.decision, "accept");
+    assert.equal(second.budget.rounds, 1);
+    assert.equal(second.usedBudget.calls, 1);
+    assert.equal(second.consumption, undefined);
+    const row = (rootWorkflowState(fixture).directorRun as any).rows[0];
+    assert.equal(row.nativeReceipt, undefined);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research host: steering cancels the live request and a late callback has no effect", async () => {
+  let releaseResearch!: (value: unknown) => void;
+  const researchHold = new Promise((resolve) => { releaseResearch = resolve; });
+  let releaseOrchestrator!: () => void;
+  const orchestratorHold = new Promise<void>((resolve) => { releaseOrchestrator = resolve; });
+  let orchestratorTurns = 0;
+  const fixture = writeDirectorRootFixture({
+    script: async (child) => {
+      if (childRole(child) === "orchestrator") {
+        orchestratorTurns += 1;
+        if (orchestratorTurns === 1) await orchestratorHold;
+      }
+    },
+  });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: () => researchHold as Promise<any>,
+      },
+    });
+    const requested = await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      ref: "1",
+    });
+    assert.equal(requested.details.code, undefined, requested.text);
+    const approved = await callTool(fixture, "director_approve");
+    assert.equal(approved.details.code, undefined, approved.text);
+    const deadline = Date.now() + 3_000;
+    while (fixture.hosted.children.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const steered = await callTool(fixture, "director_steer", {
+      text: "change the receipt rule before the next turn",
+    });
+    assert.equal(steered.details.code, undefined, steered.text);
+    releaseResearch({ ok: true, report: hostResearchReport });
+    await ticks();
+    const operation = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation)
+      .at(-1);
+    assert.equal(operation.phase, "cancelled");
+    assert.equal(operation.receipt, undefined);
+    assert.equal(operation.review, undefined);
+    assert.equal(operation.consumption, undefined);
+    const row = (rootWorkflowState(fixture).directorRun as any).rows[0];
+    assert.equal(row.nativeReceipt, undefined);
+    assert.notEqual(row.status, "accepted");
+  } finally {
+    releaseResearch?.({ ok: false, error: "cleanup" });
+    releaseOrchestrator?.();
+    fixture.cleanup();
+  }
+});
+
+test("research host: pause holds the wake and resume delivers it once", async () => {
+  let releaseResearch!: (value: unknown) => void;
+  const researchHold = new Promise((resolve) => { releaseResearch = resolve; });
+  let releaseOrchestrator!: () => void;
+  const orchestratorHold = new Promise<void>((resolve) => { releaseOrchestrator = resolve; });
+  let orchestratorTurns = 0;
+  const fixture = writeDirectorRootFixture({
+    script: async (child) => {
+      if (childRole(child) === "orchestrator") {
+        orchestratorTurns += 1;
+        if (orchestratorTurns === 1) await orchestratorHold;
+      }
+    },
+  });
+  const researchWakes = () => fixture.pi.sent.filter((entry: any) =>
+    entry.content?.customType === "workflow-director-decision" &&
+    JSON.stringify(entry.content).includes("wake-research-1"),
+  );
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: () => researchHold as Promise<any>,
+        researchReview: () => ({ decision: "accept" as const, rationale: "reviewed after resume" }),
+      },
+    });
+    await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      ref: "1",
+    });
+    const approved = await callTool(fixture, "director_approve");
+    assert.equal(approved.details.code, undefined, approved.text);
+    const deadline = Date.now() + 3_000;
+    while (fixture.hosted.children.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await fixture.pi.commands["director"].handler("pause", fixture.ctx);
+    assert.equal((rootWorkflowState(fixture).directorRun as any).phase, "paused");
+    releaseResearch({ ok: true, report: hostResearchReport });
+    await ticks();
+    const held = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation)
+      .at(-1);
+    assert.ok(held.receipt);
+    assert.equal(held.receipt.deliveredAt, undefined);
+    assert.equal(held.review, undefined);
+    assert.equal(researchWakes().length, 0);
+    await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+    await ticks();
+    const delivered = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation)
+      .at(-1);
+    assert.ok(delivered.review);
+    assert.equal(delivered.receipt.deliveredAt !== undefined, true);
+    assert.equal(researchWakes().length, 1);
+    await fixture.pi.commands["director"].handler("resume", fixture.ctx);
+    await ticks();
+    assert.equal(
+      researchWakes().length,
+      1,
+      "a repeated resume never repeats the research wake",
+    );
+  } finally {
+    releaseResearch?.({ ok: false, error: "cleanup" });
+    releaseOrchestrator?.();
+    fixture.cleanup();
+  }
+});
+
+test("research host: interrupted restore fences the old callback without relaunch", async () => {
+  let releaseResearch!: (value: unknown) => void;
+  const researchHold = new Promise((resolve) => { releaseResearch = resolve; });
+  const first = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    await bootRoot(first, {
+      schedule: () => ({ cancel() {} }),
+      deps: { researchLauncher: () => researchHold as Promise<any> },
+    });
+    await callTool(first, "director_research", {
+      question: "When is a receipt complete?",
+      ref: "1",
+    });
+    const saved = first.pi.entries.filter((entry) => entry.type === "workflow-research-operation");
+    assert.ok(saved.some((entry) => (entry.data as any).operation.phase === "running"));
+    const second = writeDirectorRootFixture({ script: async () => {} });
+    try {
+      const branch = second.ctx.sessionManager.getBranch() as Array<Record<string, unknown>>;
+      for (const entry of saved) {
+        branch.push({
+          type: "custom",
+          customType: "workflow-research-operation",
+          data: entry.data,
+        });
+      }
+      let launches = 0;
+      await bootRoot(second, {
+        schedule: () => ({ cancel() {} }),
+        deps: {
+          researchLauncher: async () => {
+            launches += 1;
+            return { ok: true as const, report: hostResearchReport };
+          },
+        },
+      });
+      const restored = second.pi.entries
+        .filter((entry) => entry.type === "workflow-research-operation")
+        .map((entry) => (entry.data as any).operation)
+        .at(-1);
+      assert.equal(restored.phase, "failed");
+      assert.equal(restored.failure.kind, "interrupted");
+      assert.equal(launches, 0);
+      const before = second.pi.entries.length;
+      releaseResearch({ ok: true, report: hostResearchReport });
+      await ticks();
+      assert.equal(second.pi.entries.length, before, "the stale callback changes no restored host state");
+    } finally {
+      second.cleanup();
+    }
+  } finally {
+    releaseResearch?.({ ok: false, error: "cleanup" });
+    first.cleanup();
+  }
+});
+
+test("research host: consumed domain evidence reaches only the scoped Planner brief", async () => {
+  const recorded = recordResearchSource(createResearchRegistry({ projectId: "p" }), {
+    url: "https://docs.example.com/receipts",
+    title: "Receipt semantics",
+    body: "A partial receipt leaves the order open until all units arrive.",
+    retrievedAt: 100,
+    version: "2026-01",
+    locator: "section 2",
+  });
+  assert.equal(recorded.ok, true);
+  const registry = (recorded as any).registry;
+  const sourceId = (recorded as any).source.sourceId;
+  const report = {
+    ...hostResearchReport,
+    findings: [{
+      claim: "receipt: a partial receipt leaves the order open",
+      evidence: ["section 2"],
+      confidence: "high" as const,
+    }],
+    citations: [sourceId],
+  };
+  let plannerTurns = 0;
+  const fixture = writeDirectorRootFixture({
+    row: {
+      status: "pending",
+      plannerAttempts: 0,
+      attempts: [],
+      currentAttemptId: undefined,
+      currentTurnToken: undefined,
+      planPath: undefined,
+      planHash: undefined,
+      planHashBody: undefined,
+      reviewVerdict: undefined,
+    },
+    script: async (child) => {
+      if (childRole(child) === "planner") {
+        plannerTurns += 1;
+        if (plannerTurns === 1) appendPlannerPlanReport(child, { planPath: fixture.planPath, reviewVerdict: "rejected" });
+      }
+    },
+  });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchRegistry: registry,
+        researchLauncher: async () => ({ ok: true as const, report }),
+        researchReview: () => ({ decision: "accept" as const, rationale: "reviewed synthetic receipt source" }),
+      },
+    });
+    const dispatched = await callTool(fixture, "director_dispatch");
+    assert.equal(dispatched.details.code, undefined, dispatched.text);
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    const requested = await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      ref: "1",
+    });
+    assert.equal(requested.details.code, undefined, requested.text);
+    await ticks();
+    const feedback = await callTool(fixture, "director_feedback", {
+      notes: "apply the reviewed partial-receipt rule",
+    });
+    assert.equal(feedback.details.code, undefined, feedback.text);
+    await ticks();
+    const operation = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation)
+      .at(-1);
+    assert.equal(operation.review.decision, "accept");
+    assert.ok(operation.consumption);
+    assert.equal(operation.consumption.consumedBy, "director-feedback");
+    const planner = fixture.hosted.children.find((child) => childRole(child) === "planner");
+    assert.ok(planner);
+    const prompts = planner.requestModels.map((entry) => entry.text).join("\n");
+    assert.match(prompts, /Reviewed research domain constraints/);
+    assert.match(prompts, /partial receipt leaves the order open/);
+    assert.doesNotMatch(prompts, /https:\/\/docs\.example\.com\/receipts/);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research host: critical provenance and source conflicts reject adoption", async () => {
+  for (const mode of ["fabricated", "conflict"] as const) {
+    const first = recordResearchSource(createResearchRegistry({ projectId: "p" }), {
+      url: "https://docs.example.com/receipt",
+      body: mode === "conflict" ? "partial receipt stays open" : "receipt rule",
+      retrievedAt: 100,
+    });
+    assert.equal(first.ok, true);
+    let registry = (first as any).registry;
+    const sourceId = (first as any).source.sourceId;
+    if (mode === "conflict") {
+      const second = recordResearchSource(registry, {
+        url: "https://docs.example.com/receipt",
+        body: "partial receipt completes the order",
+        retrievedAt: 101,
+      });
+      assert.equal(second.ok, true);
+      registry = (second as any).registry;
+    }
+    const fixture = writeDirectorRootFixture({ script: async () => {} });
+    try {
+      await bootRoot(fixture, {
+        schedule: () => ({ cancel() {} }),
+        deps: {
+          researchMaxRounds: 0,
+          researchRegistry: registry,
+          researchLauncher: async () => ({
+            ok: true as const,
+            report: {
+              ...hostResearchReport,
+              citations: [mode === "fabricated" ? "src-000000000000" : sourceId],
+            },
+          }),
+          researchReview: () => ({ decision: "accept" as const, rationale: "confident but invalid" }),
+        },
+      });
+      await callTool(fixture, "director_research", {
+        question: "When is a receipt complete?",
+        ref: "1",
+      });
+      await ticks();
+      const operation = fixture.pi.entries
+        .filter((entry) => entry.type === "workflow-research-operation")
+        .map((entry) => (entry.data as any).operation)
+        .at(-1);
+      assert.equal(operation.review.decision, "reject");
+      assert.deepEqual(operation.review.acceptedScope, []);
+      assert.equal(operation.review.domain, undefined);
+      assert.equal(operation.consumption, undefined);
+      if (mode === "fabricated") {
+        assert.ok(operation.review.assessment.issues.some((issue: any) => issue.code === "fabricated-citation"));
+      } else {
+        assert.ok(operation.review.assessment.issues.some((issue: any) => issue.code === "version-conflict"));
+      }
+      const row = (rootWorkflowState(fixture).directorRun as any).rows[0];
+      assert.equal(row.nativeReceipt, undefined);
+    } finally {
+      fixture.cleanup();
+    }
+  }
+});
+
+test("research host: partial acceptance retains unknowns without consuming a return", async () => {
+  const recorded = recordResearchSource(createResearchRegistry({ projectId: "p" }), {
+    url: "https://docs.example.com/receipt",
+    body: "partial receipt stays open",
+    retrievedAt: 100,
+  });
+  assert.equal(recorded.ok, true);
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchRegistry: (recorded as any).registry,
+        researchLauncher: async () => ({
+          ok: true as const,
+          report: {
+            ...hostResearchReport,
+            citations: [(recorded as any).source.sourceId],
+            uncertainties: ["one source is unavailable"],
+          },
+        }),
+        researchReview: () => ({
+          decision: "accept-partial" as const,
+          rationale: "partial coverage",
+          partialCoverageRationale: "the missing source does not affect this milestone",
+        }),
+      },
+    });
+    await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      ref: "1",
+    });
+    await ticks();
+    const operation = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation)
+      .at(-1);
+    assert.equal(operation.review.decision, "accept-partial");
+    assert.deepEqual(operation.review.unresolved, ["one source is unavailable"]);
+    assert.ok(operation.review.domain);
+    assert.equal(operation.consumption, undefined);
+    const row = (rootWorkflowState(fixture).directorRun as any).rows[0];
+    assert.equal(row.nativeReceipt, undefined);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research host: answered question consumes research once and duplicate is fenced", async () => {
+  let plannerTurns = 0;
+  const fixture = writeDirectorRootFixture({
+    row: {
+      status: "pending",
+      plannerAttempts: 0,
+      attempts: [],
+      currentAttemptId: undefined,
+      currentTurnToken: undefined,
+      planPath: undefined,
+      planHash: undefined,
+      planHashBody: undefined,
+      reviewVerdict: undefined,
+    },
+    script: async (child) => {
+      if (childRole(child) === "planner") {
+        plannerTurns += 1;
+        if (plannerTurns === 1) appendPlannerQuestion(child, { id: "q-1", text: "Which receipt rule applies?" });
+      }
+    },
+  });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: async () => ({ ok: true as const, report: hostResearchReport }),
+        researchReview: () => ({ decision: "accept" as const, rationale: "reviewed answer source" }),
+      },
+    });
+    const dispatched = await callTool(fixture, "director_dispatch");
+    assert.equal(dispatched.details.code, undefined, dispatched.text);
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    const requested = await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      questionId: "q-1",
+      ref: "1",
+    });
+    assert.equal(requested.details.code, undefined, requested.text);
+    await ticks();
+    const answered = await callTool(fixture, "director_answer", {
+      questionId: "q-1",
+      answers: ["keep"],
+    });
+    assert.equal(answered.details.code, undefined, answered.text);
+    await ticks();
+    const operation = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation)
+      .at(-1);
+    assert.equal(operation.review.decision, "accept");
+    assert.equal(operation.consumption.consumedBy, "director-answer");
+    const planner = fixture.hosted.children.find((child) => childRole(child) === "planner");
+    assert.ok(planner);
+    const answeredReceipts = () => planner.entries.filter((entry) =>
+      entry.customType === WORKFLOW_QUESTION_ENTRY && (entry.data as any).status === "answered",
+    );
+    assert.equal(answeredReceipts().length, 1);
+    const duplicate = await callTool(fixture, "director_answer", {
+      questionId: "q-1",
+      answers: ["change"],
+    });
+    assert.notEqual(duplicate.details.code, undefined);
+    assert.equal(answeredReceipts().length, 1);
+    assert.equal(
+      fixture.pi.entries.filter((entry) => entry.type === "workflow-research-operation" && (entry.data as any).operation.consumption).length,
+      1,
+    );
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research host: failed answer tombstone invalidates the research continuation", async () => {
+  let plannerTurns = 0;
+  const fixture = writeDirectorRootFixture({
+    row: {
+      status: "pending",
+      plannerAttempts: 0,
+      attempts: [],
+      currentAttemptId: undefined,
+      currentTurnToken: undefined,
+      planPath: undefined,
+      planHash: undefined,
+      planHashBody: undefined,
+      reviewVerdict: undefined,
+    },
+    script: async (child) => {
+      if (childRole(child) === "planner") {
+        plannerTurns += 1;
+        if (plannerTurns === 1) appendPlannerQuestion(child, { id: "q-1", text: "Which receipt rule applies?" });
+      }
+    },
+  });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchLauncher: async () => ({ ok: true as const, report: hostResearchReport }),
+        researchReview: () => ({ decision: "accept" as const, rationale: "reviewed answer source" }),
+      },
+    });
+    await callTool(fixture, "director_dispatch");
+    await fixture.hosted.waitUntilIdle();
+    await ticks();
+    await callTool(fixture, "director_research", {
+      question: "When is a receipt complete?",
+      questionId: "q-1",
+      ref: "1",
+    });
+    await ticks();
+    const planner = fixture.hosted.children.find((child) => childRole(child) === "planner");
+    assert.ok(planner);
+    const manager = planner.ctx.sessionManager as any;
+    const original = manager.appendCustomEntry;
+    manager.appendCustomEntry = (type: string, data: unknown) => {
+      if (type === WORKFLOW_QUESTION_ENTRY && (data as any).status === "answered") return undefined;
+      return original(type, data);
+    };
+    const failed = await callTool(fixture, "director_answer", {
+      questionId: "q-1",
+      answers: ["keep"],
+    });
+    assert.equal(failed.details.code, "question_receipt_failed");
+    const operation = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation)
+      .at(-1);
+    assert.equal(operation.pendingReturn, undefined);
+    assert.equal(operation.consumption, undefined);
+    assert.ok(operation.invalidatedReturn);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("research host: approved registry provenance survives restart", async () => {
+  const recorded = recordResearchSource(createResearchRegistry({ projectId: "p" }), {
+    url: "https://docs.example.com/receipt",
+    body: "partial receipt stays open",
+    retrievedAt: 100,
+  });
+  assert.equal(recorded.ok, true);
+  const registry = (recorded as any).registry;
+  const sourceId = (recorded as any).source.sourceId;
+  const first = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    await bootRoot(first, {
+      schedule: () => ({ cancel() {} }),
+      deps: { researchRegistry: registry },
+    });
+    const saved = first.pi.entries.find((entry) => entry.type === "workflow-research-registry");
+    assert.ok(saved, "the host persisted the approved registry");
+    const second = writeDirectorRootFixture({ script: async () => {} });
+    try {
+      const branch = second.ctx.sessionManager.getBranch() as Array<Record<string, unknown>>;
+      branch.push({
+        type: "custom",
+        customType: "workflow-research-registry",
+        data: saved.data,
+      });
+      await bootRoot(second, {
+        schedule: () => ({ cancel() {} }),
+        deps: {
+          researchLauncher: async () => ({
+            ok: true as const,
+            report: {
+              ...hostResearchReport,
+              citations: [sourceId],
+            },
+          }),
+          researchReview: () => ({ decision: "accept" as const, rationale: "restored source accepted" }),
+        },
+      });
+      await callTool(second, "director_research", {
+        question: "When is a receipt complete?",
+        ref: "1",
+      });
+      await ticks();
+      const operation = second.pi.entries
+        .filter((entry) => entry.type === "workflow-research-operation")
+        .map((entry) => (entry.data as any).operation)
+        .at(-1);
+      assert.equal(operation.review.decision, "accept");
+      assert.equal(operation.review.domain.facts[0].source.sourceId, sourceId);
+    } finally {
+      second.cleanup();
+    }
+  } finally {
+    first.cleanup();
+  }
+});
+
+test("research host: competing domain claims retain conflict history for one outcome", async () => {
+  const recorded = recordResearchSource(createResearchRegistry({ projectId: "p" }), {
+    url: "https://docs.example.com/receipt",
+    body: "synthetic receipt semantics",
+    retrievedAt: 100,
+  });
+  assert.equal(recorded.ok, true);
+  const sourceId = (recorded as any).source.sourceId;
+  let launches = 0;
+  const fixture = writeDirectorRootFixture({ script: async () => {} });
+  try {
+    await bootRoot(fixture, {
+      schedule: () => ({ cancel() {} }),
+      deps: {
+        researchRegistry: (recorded as any).registry,
+        researchLauncher: async () => {
+          launches += 1;
+          return {
+            ok: true as const,
+            report: {
+              ...hostResearchReport,
+              findings: [{
+                claim: launches === 1
+                  ? "receipt: a partial receipt leaves the order open"
+                  : "receipt: a partial receipt completes the order",
+                evidence: ["section 2"],
+                confidence: "high" as const,
+              }],
+              citations: [sourceId],
+            },
+          };
+        },
+        researchReview: () => ({ decision: "accept" as const, rationale: "reviewed competing source" }),
+      },
+    });
+    for (let index = 0; index < 2; index += 1) {
+      await callTool(fixture, "director_research", {
+        question: "When is a receipt complete?",
+        ref: "1",
+      });
+      await ticks();
+    }
+    const operations = fixture.pi.entries
+      .filter((entry) => entry.type === "workflow-research-operation")
+      .map((entry) => (entry.data as any).operation);
+    const second = operations.filter((operation) => operation.id === "research-2").at(-1);
+    assert.equal(second.review.decision, "accept");
+    assert.equal(second.review.domain.facts.length, 2);
+    assert.ok(second.review.domain.conflicts.length > 0);
+    assert.ok(second.review.domain.facts.some((fact: any) => fact.status === "conflict"));
+    const row = (rootWorkflowState(fixture).directorRun as any).rows[0];
+    assert.equal(row.nativeReceipt, undefined);
+  } finally {
     fixture.cleanup();
   }
 });
